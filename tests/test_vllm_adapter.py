@@ -177,6 +177,84 @@ c.chat("Qwen/Qwen3-8B", "s", "u", enable_thinking=True, max_tokens=2048, thinkin
 assert len(comp.calls) == 1 and comp.calls[0]["max_tokens"] == 2048
 print("budget boundary (>=max) falls back: OK")
 
+# ---- server-side replay of continue_final_message (Qwen3 chat template + transformers) ----
+# vLLM 0.34 把聊天模板渲染交给 transformers。continue_final_message=True 时它给最后
+# 一条消息尾部加一个标记、整段过一遍聊天模板，然后要求"原消息内容"原样出现在渲染
+# 结果里，否则报 400：
+#   "continue_final_message is set but the final message does not appear in the chat"
+# 上面的用例 1–5 只验证了"客户端发了什么"，没有回放"服务端收下后怎么处理"，所以没抓到
+# 2026-11-26 的线上 400。这里按 transformers v5.22 render_jinja_template 的同一套步骤
+# 回放，模板用真实的 Qwen3 tokenizer_config（tests/fixtures）。
+try:
+    from jinja2.sandbox import SandboxedEnvironment
+    _HAVE_JINJA = True
+except Exception:
+    _HAVE_JINJA = False
+
+_TAG = "CONTINUE_FINAL_MESSAGE_TAG "
+
+def _replay_continue_final_message(messages):
+    """回放服务端对 continue_final_message 请求的处理；校验不过时抛 ValueError（即线上的 400）。
+
+    步骤同 transformers.utils.chat_template_utils.render_jinja_template。
+    返回服务端最终送给模型的 prompt。
+    """
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "fixtures", "qwen3_chat_template.jinja")
+    with open(fixture, encoding="utf-8") as fh:
+        tpl_text = fh.read()
+    env = SandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    chat = [dict(m) for m in messages]
+    final_message = chat[-1]["content"]
+    chat[-1]["content"] = final_message + _TAG
+    rendered = env.from_string(tpl_text).render(
+        messages=chat, add_generation_prompt=False, enable_thinking=False)
+    if final_message.strip() not in rendered or _TAG.strip() not in rendered:
+        raise ValueError(
+            "continue_final_message is set but the final message does not appear "
+            "in the chat after applying the chat template!")
+    tag_loc = rendered.rindex(_TAG.strip())
+    if rendered[tag_loc: tag_loc + len(_TAG)] == _TAG:
+        return rendered[:tag_loc]
+    return rendered[:tag_loc].rstrip()
+
+if _HAVE_JINJA:
+    # case 7a: 服务端启用了 reasoning parser。它返回的是 <think> 与 </think> 之间的
+    # 原文，开头带一个换行（模型输出 "<think>\n…"）——不是去掉首尾空白的文本。
+    raw_reasoning = "\nOkay, the user asks 1+1.\n1+1 = 2. Next I need to"
+    comp = FakeCompletions([
+        FakeResp(None, reasoning=raw_reasoning, finish="length"),
+        FakeResp("The answer is 2.", finish="stop"),
+    ])
+    c._client = FakeClient(comp)
+    out = c.chat("Qwen/Qwen3-8B", "sys", "user", enable_thinking=True,
+                 max_tokens=4096, thinking_budget=2048)
+    prefix = comp.calls[1]["messages"][-1]["content"]
+    prompt = _replay_continue_final_message(comp.calls[1]["messages"])  # 修复前在这里抛 400
+    assert prompt.endswith(prefix), "server must continue exactly the prefix we sent"
+    assert prompt.endswith(_OpenAIClient._QWEN3_BUDGET_CLOSE)
+    assert out.endswith("\n</think>\n\nThe answer is 2.") and "1+1 = 2. Next I need to" in out
+    print("continue_final_message survives the server check (reasoning parser on): OK")
+
+    # case 7b: 服务端没启用 reasoning parser，思考留在 content 里。修复前这里既通不过
+    # 校验，又把已有的思考全部丢掉。
+    raw_output = "<think>\nOkay, the user asks 1+1.\n1+1 = 2. Next I need to"
+    comp = FakeCompletions([
+        FakeResp(raw_output, finish="length"),
+        FakeResp("The answer is 2.", finish="stop"),
+    ])
+    c._client = FakeClient(comp)
+    out = c.chat("Qwen/Qwen3-8B", "sys", "user", enable_thinking=True,
+                 max_tokens=4096, thinking_budget=2048)
+    prefix = comp.calls[1]["messages"][-1]["content"]
+    assert "1+1 = 2. Next I need to" in prefix, "existing thinking must be kept in the prefix"
+    prompt = _replay_continue_final_message(comp.calls[1]["messages"])
+    assert prompt.endswith(prefix)
+    assert out.endswith("\n</think>\n\nThe answer is 2.") and "1+1 = 2. Next I need to" in out
+    print("continue_final_message survives the server check (no reasoning parser): OK")
+else:
+    print("SKIP continue_final_message replay: jinja2 not installed")
+
 # case 6: zhipu chat() -> non-stream, content only (no think recombination)
 comp = FakeCompletions([FakeResp("Answer: 42", reasoning="dropped on zhipu path")])
 cz._client = FakeClient(comp); cz.is_real = True

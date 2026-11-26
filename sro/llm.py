@@ -391,7 +391,15 @@ class _OpenAIClient:
                 return "<think>\n" + reasoning + "\n</think>\n\n" + content
             return content
         # ---- 第二段：注入收尾指令，续写出答案 ----
-        prefix = "<think>\n" + reasoning + "\n" + self._QWEN3_BUDGET_CLOSE
+        # 服务端没启用 reasoning parser 时，思考留在 content 里（"<think>…[</think>答案]"）。
+        if not reasoning and content.lstrip().startswith("<think>"):
+            reasoning = content.split("<think>", 1)[1].split("</think>", 1)[0]
+        # 思考解析器返回的是 <think> 与 </think> 之间的原文，首尾带换行（"<think>\n…\n"）。
+        # Qwen3 聊天模板渲染最后一条 assistant 消息时，会先剥掉思考段首尾的换行再输出。
+        # 前缀若原样带着这些换行，渲染结果就与发出的消息对不上，transformers 的
+        # continue_final_message 校验报 400（"final message does not appear in the
+        # chat"）。这里按模板的同一规则归一化，使渲染结果恰好等于下面这个前缀。
+        prefix = "<think>\n" + reasoning.strip("\n") + "\n" + self._QWEN3_BUDGET_CLOSE
         msgs2 = messages + [{"role": "assistant", "content": prefix}]
         kw2 = dict(kwargs)
         kw2["max_tokens"] = max(256, total - budget)
