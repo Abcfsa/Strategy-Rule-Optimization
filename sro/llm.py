@@ -123,11 +123,12 @@ class _OpenAIClient:
         self._api_key = api_key or cfg.openai_api_key
         self._timeout = timeout or cfg.task_timeout
 
-        # ---- 后端类型：vllm / ollama / other ----
-        # vllm 端点行为与 ollama 有实质差异（思考开关方式、思考预算、
-        # reasoning_content 分离），按类型分派处理逻辑。
+        # ---- 后端类型：vllm / ollama / zhipu / other ----
+        # 各后端的思考开关方式不同（vllm / ollama / 智谱各有各的字段），
+        # vllm 另有思考预算与 reasoning_content 分离，按类型分派处理逻辑。
         # backend="auto" 时按 base_url 嗅探：8000 端口 / 含 "vllm" → vllm；
-        # 11434 端口 / 含 "ollama" → ollama；否则 other（走通用 OpenAI 路径）。
+        # 11434 端口 / 含 "ollama" → ollama；含 "bigmodel.cn" → zhipu；
+        # 否则 other（走通用 OpenAI 路径）。
         # 显式 backend 参数优先（供测试/特殊部署覆盖）。
         self.backend = self._detect_backend(self._base_url, backend)
 
@@ -153,10 +154,12 @@ class _OpenAIClient:
 
     @staticmethod
     def _detect_backend(base_url: str, explicit: str = "auto") -> str:
-        """判定端点后端类型。explicit ∈ {vllm, ollama, other} 时直接采用。"""
-        if explicit in ("vllm", "ollama", "other"):
+        """判定端点后端类型。explicit ∈ {vllm, ollama, zhipu, other} 时直接采用。"""
+        if explicit in ("vllm", "ollama", "zhipu", "other"):
             return explicit
         u = (base_url or "").lower()
+        if "bigmodel.cn" in u:
+            return "zhipu"
         if "vllm" in u or ":8000" in u:
             return "vllm"
         if "ollama" in u or ":11434" in u:
@@ -188,8 +191,10 @@ class _OpenAIClient:
 
         逻辑同 gepa_aime_v2.build_api_kwargs：
           - extra_params(JSON) 白名单字段直填，其余进 extra_body
-          - thinking 注入按模型族：qwen/qwq→enable_thinking；glm→reasoning；
-            其他→reasoning_effort；未被 extra_params 显式覆盖时才注入
+          - thinking 注入按端点/模型族：vllm→chat_template_kwargs.enable_thinking；
+            智谱端点的 glm→thinking.type；qwen/qwq→enable_thinking；
+            其他端点的 glm→reasoning；其他模型→reasoning_effort；
+            未被 extra_params 显式覆盖时才注入
           - max_context_len>0 → extra_body.max_model_len
         """
         import json as _json
@@ -207,11 +212,13 @@ class _OpenAIClient:
                         self._inject(kwargs, k, v)
             except _json.JSONDecodeError as e:
                 print(f"  [WARNING] Invalid EXTRA_PARAMS JSON: {e}")
-        # thinking 注入（若 extra_params 未显式覆盖）
-        _has = ("reasoning_effort" in kwargs
-                or "enable_thinking" in kwargs
-                or "enable_thinking" in kwargs.get("extra_body", {})
-                or "reasoning" in kwargs.get("extra_body", {}))
+        # thinking 注入（若 extra_params 未显式覆盖）。字段位置随 SDK 版本
+        # 不同：v1+ 落 extra_body，v0 落顶层——两处都要查，否则显式值会被覆盖。
+        def _explicit(name: str) -> bool:
+            return name in kwargs or name in kwargs.get("extra_body", {})
+
+        _has = (_explicit("reasoning_effort") or _explicit("enable_thinking")
+                or _explicit("reasoning") or _explicit("thinking"))
         ml = (model or "").lower()
         if not _has and self.backend == "vllm":
             # vLLM：qwen3 思考开关走 chat_template_kwargs.enable_thinking
@@ -224,6 +231,13 @@ class _OpenAIClient:
                 ctk["enable_thinking"] = bool(enable_thinking)
             elif enable_thinking:
                 kwargs["reasoning_effort"] = "medium"
+        elif not _has and self.backend == "zhipu" and "glm" in ml:
+            # 智谱官方端点：思考开关是 thinking.type。实测（2026-11-25，
+            # open.bigmodel.cn，glm-4.6 / glm-5.3）通用分支发的 reasoning
+            # 字段被静默忽略——ENABLE_THINKING=false 时思考照常输出。
+            # 智谱非流式原生支持思考开关，无需强制流式。
+            self._inject(kwargs, "thinking",
+                         {"type": "enabled" if enable_thinking else "disabled"})
         elif not _has:
             if enable_thinking:
                 if "qwen" in ml or "qwq" in ml:
@@ -261,9 +275,9 @@ class _OpenAIClient:
         # 显式 stream=True 任何后端都走流式
         if kwargs.get("stream") is True:
             return True
-        # vLLM 非流式原生支持 thinking（无 ollama 的
+        # vLLM / 智谱非流式原生支持 thinking（无 ollama 的
         # "enable_thinking only support stream call" 限制）
-        if getattr(self, "backend", "other") == "vllm":
+        if getattr(self, "backend", "other") in ("vllm", "zhipu"):
             return False
         return ("enable_thinking" in eb
                 or "reasoning" in eb)
@@ -409,6 +423,7 @@ class _OpenAIClient:
             分离时重组为完整 think 轨迹供反思器分析；
             thinking_budget>0 且 <max_tokens 时走两段式预算控制
             （_chat_vllm_budget）。
+          - zhipu：思考开关走 thinking.type；非流式，只取 content。
 
         可重试错误（5xx / 连接 / 限流 / 超时）自动指数退避重试，
         最多 self._max_retries 次；不可重试错误（4xx 客户端错误）直接抛。

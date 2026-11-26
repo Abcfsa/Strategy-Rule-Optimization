@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Mock tests for vLLM adaptation (no server needed; delete after use)."""
+"""Mock tests for the backend-aware client (vLLM / Zhipu); no server needed."""
 import io, os, sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.path.insert(0, ".")
@@ -48,6 +48,51 @@ if co._sdk_major() >= 1:
 else:
     assert kwo_on.get("enable_thinking") is True  # v0 top-level injection (pre-existing)
 print("ollama path unchanged: OK")
+
+# ---- zhipu path: thinking.type switch, no inert `reasoning`, no forced stream ----
+def _field(kw, name):
+    """读注入的字段：SDK v1+ 在 extra_body，v0 在顶层。"""
+    if _OpenAIClient._sdk_major() >= 1:
+        return kw.get("extra_body", {}).get(name)
+    return kw.get(name)
+
+def _has_field(kw, name):
+    if _OpenAIClient._sdk_major() >= 1:
+        return name in kw.get("extra_body", {})
+    return name in kw
+
+assert _OpenAIClient._detect_backend("https://open.bigmodel.cn/api/paas/v4") == "zhipu"
+assert _OpenAIClient._detect_backend("https://open.bigmodel.cn/api/coding/paas/v4") == "zhipu"
+cz = _OpenAIClient(base_url="https://open.bigmodel.cn/api/paas/v4", api_key="sk-test")
+assert cz.backend == "zhipu"
+kz_off = cz.build_api_kwargs("glm-4.6", temperature=0.0, max_tokens=4096,
+                             enable_thinking=False, max_context_len=0, extra_params="")
+assert _field(kz_off, "thinking") == {"type": "disabled"}
+assert not _has_field(kz_off, "reasoning"), "zhipu ignores `reasoning`; must not be sent"
+assert "reasoning_effort" not in kz_off
+kz_on = cz.build_api_kwargs("glm-4.6", temperature=0.0, max_tokens=4096,
+                            enable_thinking=True, max_context_len=0, extra_params="")
+assert _field(kz_on, "thinking") == {"type": "enabled"}
+assert not _has_field(kz_on, "reasoning")
+# zhipu: no forced streaming
+assert cz._needs_stream(kz_on) is False and cz._needs_stream(kz_off) is False
+# explicit thinking in EXTRA_PARAMS wins; no stray auto-injected fields
+kz_ov = cz.build_api_kwargs("glm-4.6", temperature=0.0, max_tokens=4096,
+                            enable_thinking=False, max_context_len=0,
+                            extra_params='{"thinking": {"type": "enabled"}}')
+assert _field(kz_ov, "thinking") == {"type": "enabled"}
+assert not _has_field(kz_ov, "reasoning")
+# non-glm model on a zhipu endpoint keeps the generic path
+kz_q = cz.build_api_kwargs("qwen3:8b", temperature=0.0, max_tokens=4096,
+                           enable_thinking=False, max_context_len=0, extra_params="")
+assert kz_q.get("reasoning_effort") == "none" and not _has_field(kz_q, "thinking")
+# glm model on a NON-zhipu endpoint keeps the old `reasoning` field (unchanged)
+cg = _OpenAIClient(base_url="https://api.openai.com/v1", api_key="sk-test")
+assert cg.backend == "other"
+kg = cg.build_api_kwargs("glm-4.6", temperature=0.0, max_tokens=4096,
+                         enable_thinking=False, max_context_len=0, extra_params="")
+assert _field(kg, "reasoning") is False and not _has_field(kg, "thinking")
+print("zhipu path + generic glm path regression: OK")
 
 # ---- mock vllm server responses ----
 class FakeMessage:
@@ -131,6 +176,16 @@ c._client = FakeClient(comp)
 c.chat("Qwen/Qwen3-8B", "s", "u", enable_thinking=True, max_tokens=2048, thinking_budget=2048)
 assert len(comp.calls) == 1 and comp.calls[0]["max_tokens"] == 2048
 print("budget boundary (>=max) falls back: OK")
+
+# case 6: zhipu chat() -> non-stream, content only (no think recombination)
+comp = FakeCompletions([FakeResp("Answer: 42", reasoning="dropped on zhipu path")])
+cz._client = FakeClient(comp); cz.is_real = True
+out = cz.chat("glm-4.6", "sys", "user", enable_thinking=True, max_tokens=4096)
+assert len(comp.calls) == 1
+assert comp.calls[0].get("stream") is not True
+assert _field(comp.calls[0], "thinking") == {"type": "enabled"}
+assert out == "Answer: 42"
+print("zhipu chat() non-stream path: OK")
 
 # ---- LM wiring ----
 cfg = get_config()
