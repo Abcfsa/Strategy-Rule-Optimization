@@ -54,3 +54,31 @@ python main.py --demo
 替换 `sro/llm.py` 中各 `_call_llm()` 占位（已用注释标明接入点），
 `Embedder.embed()` 替换为真实 embedding（OpenAI / sentence-transformers），
 `KnowledgeBase.retrieve()` 可换 FAISS/Chroma。
+
+## 带 RL 模式（可选）
+
+安装：RL 模式在上述安装之外，还需要在 Python >= 3.11 的环境里
+`pip install -r requirements-rl.txt`（TRL 1.19.0、peft >= 0.18、
+vLLM 0.23–0.34）。`RL_MODE=off`（默认）时完全不需要这些依赖。
+
+最短命令：
+
+```bash
+python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --rl-model-path /path/to/Qwen3-1.7B
+```
+
+注意事项：
+
+- RL 模式下评测端点（`vllm serve`）由程序自己起停，运行期间不要在
+  同一张 GPU 上另起其他 vLLM。
+- `TASK_MODEL` 在 RL 模式下不生效：任务模型就是 `RL_MODEL_PATH` 指定的
+  本地模型（反思模型仍走平时的端点）。
+- `RL_GRPO_OVERRIDES` 可透传额外的 `GRPOConfig` 字段；决定采样预算和
+  思考开关的键会被拒绝（`max_steps`、`generation_batch_size`、
+  `steps_per_generation`、`num_generations`、`per_device_train_batch_size`、
+  `gradient_accumulation_steps`、`vllm_max_model_length`、`output_dir`、
+  `seed`、`chat_template_kwargs`）。
+
+真机自检：`scripts/check_prompt_parity.py` 核对 RL 训练侧与评测侧的
+提示渲染 / 判分是否一致；`scripts/collect_results.py` 把多个 run 的
+summary.json 汇成一张对比表。

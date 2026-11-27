@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""scripts/collect_results.py 的汇总测试（任务 10 Step 1）。
+"""scripts/ 下独立小工具的本地测试。
 
-构造 off 与 rl_only 两个伪 run 目录，验证 collect_rows 的行结构、
-off 行的顶层字段回填、rl 行的 rl 块解析（允许残缺），以及
-render_markdown 的表格输出。在仓库根目录运行。
+任务 10 Step 1：collect_results.py 的汇总测试。构造 off 与 rl_only
+两个伪 run 目录，验证 collect_rows 的行结构、off 行的顶层字段回填、
+rl 行的 rl 块解析（允许残缺），以及 render_markdown 的表格输出。
+
+任务 11 Step 1：check_prompt_parity.py 只本地测纯 Python 的 compare
+（两个真机模式需要 GPU / vLLM / transformers，只能读代码确认）。
+在仓库根目录运行。
 """
 import importlib.util, sys, os, json, tempfile
 sys.path.insert(0, ".")
@@ -38,3 +42,9 @@ assert rows[1]["accuracy"]["empty_strategy"] == 0.68
 table = cr.render_markdown(rows)
 assert "| sro_only |" in table and "| rl_only |" in table and "0.73" in table and "—" in table
 print("collect_results: OK")
+
+# ---- 任务 11 Step 1：check_prompt_parity.compare（纯 Python，本地可测）----
+cp = load("check_prompt_parity")
+assert cp.compare([[1, 2], [3, 4], [5]], [[1, 2], [3, 5], [5]]) == [1]
+assert cp.compare([], []) == []
+print("check_prompt_parity: OK")
