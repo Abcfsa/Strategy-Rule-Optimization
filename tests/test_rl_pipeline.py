@@ -38,6 +38,8 @@ assert (cfg.rl_temperature, cfg.rl_beta, cfg.rl_loss_type, cfg.rl_use_vllm) == (
 assert (cfg.rl_vllm_gpu_mem_util, cfg.rl_port, cfg.rl_grpo_overrides) == (0.25, 8000, {})
 cfg.rl_model_path = "/m/Qwen3-1.7B"
 cfg.validate_rl()                      # 默认值加上模型路径就合法
+cfg.rl_model_path = "/m/Qwen3-1.7B/"
+cfg.validate_rl()                      # 尾部斜杠/反斜杠先剥掉再取 basename
 
 os.environ["RL_GRPO_OVERRIDES"] = '{"epsilon_high": 0.28, "scale_rewards": "batch"}'
 assert Config.load().rl_grpo_overrides == {"epsilon_high": 0.28, "scale_rewards": "batch"}
@@ -67,4 +69,58 @@ assert "RL_STEPS" in rl_error(rl_steps=0)
 assert "RL_PROMPTS_PER_STEP" in rl_error(rl_prompts_per_step=0)
 assert "RL_LEARNING_RATE" in rl_error(rl_learning_rate=0)
 assert "RL_PORT" in rl_error(rl_port=80)
+assert "RL_MODE" in rl_error(rl_mode="rlonly")   # 拼错的模式值不能静默走 RL 路径
 print("rl config: OK")
+
+# ---------------------------------------------------------------------------
+# 任务 4：数据行和奖励函数
+# ---------------------------------------------------------------------------
+
+from sro.rl.data import render_train_rows
+from sro.rl.reward import completion_text, make_correctness_reward
+
+# 只用 gsm8k / math500 的用例：引擎绑定的是这两个数据集的混合，格式和判分器都按样本标签分派
+train_cases = [c for c in CASES if c["name"] != "mutate" and c["sample"].dataset in ("gsm8k", "math500")]
+assert len(train_cases) == 9                         # 含一条答错的 gsm8k_wrong
+eng = build_engine("gsm8k+math500", strategy="Check the algebra.")
+lm = eng.task_lm
+tmp = tempfile.mkdtemp()
+
+rows = render_train_rows([c["sample"] for c in train_cases], lm)
+assert list(rows[0]) == ["prompt", "gold", "answer_type", "dataset"]
+assert len(rows) == 9
+for row, c in zip(rows, train_cases):
+    assert row["prompt"] == lm.render_messages(c["sample"].problem, None, c["sample"].dataset)
+    assert (row["gold"], row["answer_type"], row["dataset"]) == \
+        (c["sample"].answer, c["sample"].answer_type, c["sample"].dataset)
+assert {r["dataset"] for r in rows} == {"gsm8k", "math500"}
+
+# 奖励 == TaskLM.run 的判定
+rec = RecordingClient()
+lm.client = rec
+comps = [[{"role": "assistant", "content": c["raw"]}] for c in train_cases]
+cols = {k: [r[k] for r in rows] for k in ("gold", "answer_type", "dataset")}
+reward = make_correctness_reward(lm.judge_output, log_path=os.path.join(tmp, "rollouts.jsonl"))
+rewards = reward(prompts=[r["prompt"] for r in rows], completions=comps,
+                 completion_ids=None, **cols)
+expected = []
+for c in train_cases:
+    rec.raw = c["raw"]
+    expected.append(1.0 if lm.run(c["sample"].problem, gold_answer=c["sample"].answer,
+                                  sample_dataset=c["sample"].dataset).result.correct else 0.0)
+assert rewards == expected and 0.0 in rewards and 1.0 in rewards
+# 输入逆序，奖励跟着逆序：gold 和 completion 不能错位
+rev_cols = {k: v[::-1] for k, v in cols.items()}
+rev = reward(prompts=[r["prompt"] for r in rows][::-1], completions=comps[::-1],
+             completion_ids=None, **rev_cols)
+assert rev == rewards[::-1]
+
+lines = [json.loads(x) for x in open(os.path.join(tmp, "rollouts.jsonl"), encoding="utf-8")]
+assert len(lines) == 2 * len(rows)   # 每判一条追加一行；上面调了两次
+assert set(lines[0]) == {"step", "system", "user", "completion", "gold", "answer", "correct", "reward"}
+
+assert completion_text("plain") == "plain"
+assert completion_text([{"role": "assistant", "content": "ab"}]) == "ab"
+assert completion_text([{"role": "assistant", "content": [
+    {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]) == "ab"
+print("rl data + reward: OK")

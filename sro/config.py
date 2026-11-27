@@ -317,6 +317,10 @@ class Config:
         消息格式 "<环境变量名>: <原因>"。RL_MODE=off 时不调用本方法，
         不影响既有流程。
         """
+        # 模式开关本身先校验：拼错的取值（如 rlonly）会静默走 RL 路径
+        if self.rl_mode not in ("off", "rl_only"):
+            raise ValueError(
+                f"RL_MODE: must be 'off' or 'rl_only' (got '{self.rl_mode}')")
         # 模型路径：思考开关按模型名判断（见 _OpenAIClient.build_api_kwargs），
         # M1 只支持名字含 qwen 的模型
         if not self.rl_model_path:
@@ -324,7 +328,8 @@ class Config:
                 "RL_MODEL_PATH: must be a local weight directory or HF id; "
                 "the thinking switch is decided by the model name, and M1 "
                 "only supports models whose name contains 'qwen'")
-        name = os.path.basename(self.rl_model_path).lower()
+        # 尾部斜杠/反斜杠先剥掉：basename 对 "/m/Qwen3-1.7B/" 会返回空串
+        name = os.path.basename(self.rl_model_path.rstrip("/\\")).lower()
         if "qwen" not in name and "qwq" not in name:
             raise ValueError(
                 "RL_MODEL_PATH: the thinking switch is decided by the model "
