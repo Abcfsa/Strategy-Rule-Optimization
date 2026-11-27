@@ -285,6 +285,18 @@ except EndpointStartupError as e:
     missing = str(e)
 assert "qwen3-rl-lora" in missing and missing_proc.terminated
 
+# (2b) /v1/models 前两次瞬时取不到（None）：按 poll_interval 重试，
+#      第三次拿到完整列表 → start() 成常（健康服务器不能被误杀）
+retry_proc, models_seen = FakeProc(), []
+def flaky_models(url):
+    models_seen.append(url)
+    return None if len(models_seen) <= 2 else MODELS_OK
+with VllmEndpoint(spec, log_path=os.path.join(tmp, "flaky.log"), poll_interval=0.05,
+                  popen=lambda cmd, stdout, stderr: retry_proc,
+                  http_get=SeqHttp(), http_get_json=flaky_models):
+    pass
+assert len(models_seen) == 3                 # None×2 → 重试 → 第三次成功
+
 # (3) with 体抛异常时 stop() 自己也炸：原始异常照传，stop 的错误只告警
 boom_proc = FakeProc()
 def _bad_terminate():
@@ -557,11 +569,12 @@ print("main rl mode: OK")
 
 # ---------------------------------------------------------------------------
 # 终审修复：RL 评测强制关思考（I2）/ phase 与 trainer 的空池守卫（b、c）/
-# release_training_memory（C1，本机无 CUDA 也须正常返回）
+# 显存释放（C1：拆成 shutdown_generation_engine + flush_gpu_memory，
+# 顺序 shutdown → 断引用 → collect → CUDA flush）
 # ---------------------------------------------------------------------------
 
 import sro.rl.trainer as T
-from sro.rl.trainer import release_training_memory
+from sro.rl.trainer import flush_gpu_memory, shutdown_generation_engine
 
 # (i) RL 模式评测期间强制关思考，run_rl_only 返回与抛异常后都恢复。
 # 用全新引擎（build_engine 新建）：前面的 eng 挂着各段的假件，残留状态。
@@ -632,16 +645,76 @@ except ValueError as e:
 assert "rows" in rows_msg
 assert not ({name for name in heavy if name in sys.modules} - before)
 
-# (iv) release_training_memory：裸 trainer（vllm_generation=None）正常返回；
-# 带假引擎链时 engine_core.shutdown() 被调用
+# (iv) 拆分后的两个释放函数各自的行为：shutdown_generation_engine 只停
+# 引擎（裸 trainer 无引擎链时正常返回，有链时 engine_core.shutdown 被调）
 class BareTrainer:
     vllm_generation = None
-release_training_memory(BareTrainer())
+shutdown_generation_engine(BareTrainer())
 shutdown_calls = []
 core = SimpleNamespace(shutdown=lambda: shutdown_calls.append(1))
 chained = SimpleNamespace(
     vllm_generation=SimpleNamespace(
         llm=SimpleNamespace(llm_engine=SimpleNamespace(engine_core=core))))
-release_training_memory(chained)
+shutdown_generation_engine(chained)
 assert shutdown_calls == [1]
+
+# (v) 释放顺序：shutdown → 引用断掉（CPython 引用计数使 __del__ 即刻
+# 触发）→ collect → CUDA flush。train() 的 finally 就是这三句（trl 本机
+# 没有，finally 本身只能靠读代码钉）；这里逐句复放 finally 的序列，
+# 钉死每一步的效果：shutdown 只停引擎、断引用即刻触发 __del__、
+# flush_gpu_memory 内部先 gc.collect 再碰 CUDA。gc 在 trainer 模块是
+# 模块级名字，测试换入间谍（用完恢复）；torch.cuda 的两个入口同理
+order = []
+class DelTrainer:
+    vllm_generation = None
+    def __del__(self):
+        order.append("dropped")
+dt = DelTrainer()
+dt.vllm_generation = SimpleNamespace(
+    llm=SimpleNamespace(llm_engine=SimpleNamespace(
+        engine_core=SimpleNamespace(shutdown=lambda: order.append("shutdown")))))
+import torch
+has_cuda = torch.cuda.is_available()
+saved_gc, T.gc = T.gc, SimpleNamespace(collect=lambda: order.append("collect"))
+saved_empty = torch.cuda.empty_cache
+saved_mem = torch.cuda.mem_get_info
+if has_cuda:                                 # 无 CUDA 的机器上 flush 碰不到 CUDA
+    torch.cuda.empty_cache = lambda: order.append("flush")
+    torch.cuda.mem_get_info = lambda: (0, 0)
+try:
+    shutdown_generation_engine(dt)           # train() finally 第 1 句
+    dt = None                                # 第 2 句：断掉唯一强引用
+    flush_gpu_memory()                       # 第 3 句
+finally:
+    T.gc = saved_gc
+    torch.cuda.empty_cache, torch.cuda.mem_get_info = saved_empty, saved_mem
+assert order == (["shutdown", "dropped", "collect", "flush"] if has_cuda
+                 else ["shutdown", "dropped", "collect"]), order
+
+# (vi) 实证（本机可见 CUDA 设备时执行）：256 MiB 真张量挂在假 trainer 上，
+# 走 train() finally 的三句释放，memory_reserved 应回到分配前水平；
+# 反例（旧顺序：先 flush 后断引用）则 256 MiB 仍预留
+if has_cuda:
+    MiB = 1024 * 1024
+    T.flush_gpu_memory()                     # 清场
+    base = torch.cuda.memory_reserved()
+    class BlobTrainer:
+        vllm_generation = None
+    blob = BlobTrainer()
+    blob.tensor = torch.empty(64 * 1024 * 1024, dtype=torch.float32, device="cuda")
+    assert torch.cuda.memory_reserved() >= base + 200 * MiB    # 256 MiB 已预留
+    shutdown_generation_engine(blob)         # 新顺序（train() finally 三句）
+    blob = None
+    flush_gpu_memory()
+    after = torch.cuda.memory_reserved()
+    blob2 = BlobTrainer()                    # 反例：旧顺序（先 flush 后断引用）
+    blob2.tensor = torch.empty(64 * 1024 * 1024, dtype=torch.float32, device="cuda")
+    flush_gpu_memory()                       # 引用还活着：empty_cache 释放不了
+    blob2 = None                             # 断引用但不再 flush：预留不归还
+    stale = torch.cuda.memory_reserved()
+    flush_gpu_memory()                       # 清场，不影响后续
+    assert after <= base + 32 * MiB, (base, after)              # 回到分配前水平
+    assert stale >= base + 200 * MiB, (base, stale)             # 旧顺序：仍被占
+    print(f"gpu release order: base={base / MiB:.1f} MiB, "
+          f"new-order after={after / MiB:.1f} MiB, old-order stale={stale / MiB:.1f} MiB")
 print("final fix wave: OK")

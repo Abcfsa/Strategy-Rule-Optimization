@@ -7,6 +7,7 @@ build_lora_config 的函数体内导入，保证未装依赖的机器也能 impo
 """
 from __future__ import annotations
 
+import gc     # 标准库轻依赖，放模块级：flush_gpu_memory 经模块命名空间取 gc.collect，测试由此换入间谍
 import os
 import time
 from dataclasses import dataclass
@@ -159,25 +160,16 @@ def algorithm_record(grpo_config) -> dict:
     return {key: getattr(grpo_config, key) for key in ALGORITHM_KEYS}
 
 
-def release_training_memory(trainer) -> None:
-    """训练结束后释放显存，给随后的评测端点（vllm serve）腾出整卡。
+def shutdown_generation_engine(trainer) -> None:
+    """释放第一步：显式停掉 TRL colocate 的 vLLM 引擎。
 
-    依次做三件事（调用方在调用之后不得再持有 trainer 的引用，本函数
-    的 gc.collect() 才能回收训练对象图）：
-    1. 显式停掉 TRL colocate 的 vLLM 引擎。TRL 1.19 没有公开的关闭
-       API，只能沿 trainer.vllm_generation.llm.llm_engine.engine_core 取
-       engine-core 客户端、调它公开的 shutdown()（vLLM 0.34 的
-       MPClient.shutdown）；不停的话引擎子进程要等 GC 才退，显存一直
-       被占，vllm serve（默认要 90% 显存）就起不来。全程 getattr 链
-       防御：use_vllm 关闭时 trainer 上根本没有 vllm_generation。
-    2. gc.collect()：回收 trainer / 优化器 / 模型对象图里的引用环。
-    3. torch 可用时 synchronize + empty_cache，并打印一行剩余显存
-       （GPU 机器上排查就看这一行）。torch 未安装（无 GPU 的开发机）
-       时静默跳过。
+    TRL 1.19 没有公开的关闭 API，只能沿 trainer.vllm_generation.llm.
+    llm_engine.engine_core 取 engine-core 客户端、调它公开的 shutdown()
+    （vLLM 0.34 的 MPClient.shutdown）；不停的话引擎子进程要等 GC 才
+    退，显存一直被占，vllm serve（默认要 90% 显存）就起不来。全程
+    getattr 链防御：use_vllm 关闭时 trainer 上根本没有 vllm_generation
+    属性。只停引擎、不碰 gc / CUDA——顺序见 train() 的 finally。
     """
-    import gc
-
-    # 1. 停掉 colocated 的 vLLM engine-core（若有）
     engine_core = getattr(getattr(getattr(getattr(
         trainer, "vllm_generation", None), "llm", None),
         "llm_engine", None), "engine_core", None)
@@ -188,10 +180,21 @@ def release_training_memory(trainer) -> None:
         except Exception as e:
             print(f"[WARN] failed to shut down the colocated vLLM engine: {e}")
 
-    # 2. 回收训练对象图（引用环靠 gc，单引用计数靠调用方丢弃 trainer）
-    gc.collect()
 
-    # 3. 清空 CUDA 缓存并报告剩余显存；无 torch / 无 CUDA 时静默返回
+def flush_gpu_memory() -> None:
+    """释放第三步：回收训练对象图并清空 CUDA 缓存（打印剩余显存）。
+
+    必须在调用方断开 trainer 的最后强引用之后再调：gc.collect() 只有
+    在没有强引用时才收得动训练对象图，torch.cuda.empty_cache() 只有在
+    张量已释放时才归还缓存块——引用不断掉，这两步都是空转（复检在
+    本机 CUDA 设备上实测过：先 flush 后断引用，256 MiB 一直预留）。
+
+    torch 未安装（无 GPU 的开发机）或无 CUDA 时静默返回；
+    synchronize / empty_cache / mem_get_info 的失败只打英文告警——
+    本函数会在训练抛异常的路径上从 finally 里调用，任何失败都不得
+    顶掉原始异常。GPU 机器上排查就看打印的这一行。
+    """
+    gc.collect()
     try:
         import torch
     except ImportError:
@@ -202,8 +205,16 @@ def release_training_memory(trainer) -> None:
         torch.cuda.synchronize()
     except Exception as e:
         print(f"[WARN] torch.cuda.synchronize() failed: {e}")
-    torch.cuda.empty_cache()
-    free, total = torch.cuda.mem_get_info()
+    try:
+        torch.cuda.empty_cache()
+    except Exception as e:
+        print(f"[WARN] torch.cuda.empty_cache() failed: {e}")
+        return
+    try:
+        free, total = torch.cuda.mem_get_info()
+    except Exception as e:
+        print(f"[WARN] torch.cuda.mem_get_info() failed: {e}")
+        return
     print(f"[RL] GPU memory after training: "
           f"{free / (1 << 30):.2f} GiB free of {total / (1 << 30):.2f} GiB")
 
@@ -215,9 +226,11 @@ def train(model_path: str, rows: list[dict], reward_func,
     trl 在函数体内导入。reward_func 是 make_correctness_reward 的返回值，
     TRL 会把数据集各列（gold / answer_type / dataset）按行对齐地传给它。
 
-    训练与保存（成功或抛异常）结束后调 release_training_memory 释放显存
-    （try/finally，失败也不留孤儿 engine-core 进程）。trainer 只活在
-    _fit_and_save 的栈帧里：帧一结束引用即断，随后的流程不再碰到它。
+    训练与保存（成功或抛异常）结束后释放显存（try/finally）。释放顺序
+    是关键（终审复检 C1）：停引擎 → 把本帧的 trainer 局部置 None（断掉
+    最后强引用；正在传的 traceback 只保持帧对象，帧里的这个局部已经
+    不再指向 trainer）→ gc 回收 + 清 CUDA 缓存。TrainOutcome 要的值在
+    释放之前取尽（释放之后 trainer 不可再用）。
     """
     # 空 rows 守卫放在 import trl 之前：空数据集不该付出加载重依赖的代价
     # （不拦的话 max([]) 会抛一条没人看得懂的 ValueError）
@@ -242,38 +255,40 @@ def train(model_path: str, rows: list[dict], reward_func,
         cfg, seed=seed, output_dir=os.path.join(run_dir, "trl"),
         max_model_len=max_model_len))
 
-    # 3. 计时训练，把 adapter 存到 run_dir/adapter（PEFT 模型的
-    #    save_model 只落 adapter 权重与配置，不落 base）。trainer 只活在
-    #    _fit_and_save 的栈帧里，TrainOutcome 要的值在释放显存之前取尽
-    #    （释放之后 trainer 不可再用），captured 带出来。
+    # 3. 建 trainer：base 模型冻结，peft_config 注入 LoRA 只训 adapter
+    trainer = trl.GRPOTrainer(
+        model=model_path,
+        reward_funcs=[reward_func],
+        args=grpo_config,
+        train_dataset=to_hf_dataset(rows),
+        peft_config=build_lora_config(cfg),
+    )
+
+    # 4. 计时训练（只计 trainer.train()：gpu_seconds 口径不含 save_model），
+    #    再把 adapter 存到 run_dir/adapter（PEFT 模型的 save_model 只落
+    #    adapter 权重与配置，不落 base）。TrainOutcome 要的值在释放显存
+    #    之前取尽，captured 带出来。
     adapter_dir = os.path.join(run_dir, "adapter")
     start = time.monotonic()
     captured: dict = {}
+    try:
+        trainer.train()
+        captured["seconds"] = time.monotonic() - start
+        trainer.save_model(adapter_dir)
+        captured["steps"] = trainer.state.global_step
+        captured["generation_batch_size"] = trainer.args.generation_batch_size
+        captured["log_history"] = list(trainer.state.log_history)
+        captured["algorithm"] = algorithm_record(trainer.args)
+    finally:
+        # 5. 释放显存（成功失败都执行）。三句顺序不可换：
+        #    停引擎 → 断引用 → 回收清缓存。trainer 还被本帧局部（以及
+        #    抛异常时 traceback 保持的帧）引用时，gc.collect() 收不动
+        #    训练对象图、empty_cache() 也放不出它占的显存。
+        shutdown_generation_engine(trainer)
+        trainer = None      # 断掉最后强引用：本帧局部、helper 形参从此都不再持有
+        flush_gpu_memory()
 
-    def _fit_and_save() -> None:
-        # 建 trainer：base 模型冻结，peft_config 注入 LoRA 只训 adapter
-        trainer = trl.GRPOTrainer(
-            model=model_path,
-            reward_funcs=[reward_func],
-            args=grpo_config,
-            train_dataset=to_hf_dataset(rows),
-            peft_config=build_lora_config(cfg),
-        )
-        try:
-            trainer.train()
-            trainer.save_model(adapter_dir)
-            captured["seconds"] = time.monotonic() - start
-            captured["steps"] = trainer.state.global_step
-            captured["generation_batch_size"] = trainer.args.generation_batch_size
-            captured["log_history"] = list(trainer.state.log_history)
-            captured["algorithm"] = algorithm_record(trainer.args)
-        finally:
-            # 成功失败都释放显存：训练/保存抛异常也不留孤儿 engine-core
-            release_training_memory(trainer)
-
-    _fit_and_save()
-
-    # 4. 汇总：rollouts = 步数 × 每批生成数；reward 取最后一条带 reward
+    # 6. 汇总：rollouts = 步数 × 每批生成数；reward 取最后一条带 reward
     #    键的日志条目（log_history 末尾是耗时汇总条，未必带 reward）
     steps = captured["steps"]
     rewards = [e["reward"] for e in captured["log_history"]

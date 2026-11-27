@@ -29,6 +29,11 @@ LORA_MODEL_NAME = "qwen3-rl-lora"
 # vLLM 0.34 的命令行入口：python -m vllm.entrypoints.cli.main serve <model> ...
 _DEFAULT_PROGRAM = [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 
+# /v1/models 在 /health 刚转绿时可能瞬时取不到（http_get_json 返回
+# None），按 poll_interval 重试这么多次再下结论；拿到了 dict 但缺
+# 模型名是立即错误，不重试
+_MODELS_CHECK_ATTEMPTS = 5
+
 
 @dataclass
 class ServeSpec:
@@ -205,10 +210,19 @@ class VllmEndpoint:
 
         /health 为 200 只说明"这个端口有个服务器"，可能是没停干净的
         旧进程（抢在新服务器绑定端口之前答了轮询）。基座名必须在；
-        配置了 adapter 时 LoRA 名也必须在。缺谁就抛 EndpointStartupError
-        点名（start 的 except 会先停掉子进程再抛）。
+        配置了 adapter 时 LoRA 名也必须在。/v1/models 在 /health 刚转
+        绿时可能瞬时取不到（http_get_json 返回 None），按 poll_interval
+        重试几轮再下结论，不能把刚起好的健康服务器当成"全缺"杀掉；
+        拿到了 dict 但缺模型名则立即报错、不重试。缺谁就抛
+        EndpointStartupError 点名（start 的 except 会先停掉子进程再抛）。
         """
-        payload = self._http_get_json(self.base_url + "/v1/models")
+        payload = None
+        for attempt in range(_MODELS_CHECK_ATTEMPTS):
+            payload = self._http_get_json(self.base_url + "/v1/models")
+            if payload is not None:
+                break
+            if attempt + 1 < _MODELS_CHECK_ATTEMPTS:
+                time.sleep(self.poll_interval)
         served = set()
         if isinstance(payload, dict) and isinstance(payload.get("data"), list):
             for item in payload["data"]:
