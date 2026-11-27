@@ -684,7 +684,8 @@ class TaskLM:
     def __init__(self, embedder: Optional[Embedder] = None,
                  temperature: Optional[float] = None,
                  max_tokens: Optional[int] = None,
-                 thinking_budget: Optional[int] = None) -> None:
+                 thinking_budget: Optional[int] = None,
+                 client: Optional[_OpenAIClient] = None) -> None:
         cfg = get_config()
         self.strategy: Strategy = Strategy(text="", version=0)
         self.model = cfg.task_model
@@ -718,10 +719,21 @@ class TaskLM:
         self.dataset_judgers: dict[str, callable] = {}
         self.dataset_formats: dict[str, str] = {}
         self.dataset_answer_types: dict[str, str] = {}
+        # 显式注入的 LLM 客户端（None 时走模块级 _get_task_client 单例），
+        # 供 RL 管线在实例级替换客户端（记录请求 / 离线回放）。
+        self.client: Optional[_OpenAIClient] = client
+        # run() 已发送的请求计数（RL 采样口径按前后差值统计）。
+        self.n_calls: int = 0
+
+    def _get_client(self) -> _OpenAIClient:
+        """返回本次调用使用的客户端：注入的 client 优先，否则模块级单例。"""
+        if self.client is not None:
+            return self.client
+        return _get_task_client()
 
     def _call_llm(self, system: str, user: str) -> str:
         """真实模型调用。无 key 时由 _OpenAIClient 自动回退占位。"""
-        return _get_task_client().chat(
+        return self._get_client().chat(
             self.model, system, user, timeout=self.timeout,
             temperature=self.temperature, max_tokens=self.max_tokens,
             enable_thinking=self.enable_thinking,
@@ -729,6 +741,54 @@ class TaskLM:
             extra_params=self.extra_params,
             thinking_budget=self.thinking_budget,
         )
+
+    # ---- 接口：请求渲染与判分（RL 管线复用；run() 内部也走这里）----
+    def _few_shot_text(self, context_examples) -> str:
+        """把 few-shot 例子拼成单段文本（空列表返回空串）。"""
+        return "\n".join(e.to_prompt_str() for e in (context_examples or []))
+
+    def resolve_judger(self, sample_dataset: str = "") -> Optional[callable]:
+        """按样本数据集标签选判分器；无标签或未注册时回退单数据集默认。"""
+        judger = self.dataset_judgers.get(sample_dataset) if sample_dataset else None
+        if judger is None:
+            judger = self.judger
+        return judger
+
+    def resolve_answer_type(self, answer_type: Optional[str],
+                            sample_dataset: str = "") -> str:
+        """解析答案类型：显式传入优先；否则按样本标签查表，空则退回
+        单数据集默认字段（与旧 run() 内联逻辑逐字一致）。"""
+        if answer_type is None:
+            answer_type = (self.dataset_answer_types.get(sample_dataset, "")
+                           if sample_dataset else "") or self.dataset_answer_type
+        return answer_type
+
+    def render_messages(self, problem: str, context_examples=None,
+                        sample_dataset: str = "") -> list[dict]:
+        """渲染本次请求的 messages：[system, user] 两条。
+
+        system = 格式指令（按样本标签选，空标签回退单数据集字段）
+        → 策略 → few-shot；user = 题目原文。与旧 run() 的请求逐字节一致。
+        """
+        fmt = self.dataset_formats.get(sample_dataset, "") if sample_dataset else ""
+        if not fmt:
+            fmt = self.dataset_format
+        few_shot = self._few_shot_text(context_examples)
+        system_prompt = self._assemble_system_prompt(few_shot, fmt)
+        return [{"role": "system", "content": system_prompt},
+                {"role": "user", "content": problem}]
+
+    def judge_output(self, raw: str, gold_answer: Optional[str],
+                     answer_type: Optional[str] = None,
+                     sample_dataset: str = "") -> tuple[str, bool]:
+        """判分出口：解析答案类型与判分器后交给 _parse_output。
+
+        answer_type 为 None 时按 sample_dataset / 单数据集字段解析；
+        verifiable/redaction 类型对完整 raw 判分（不抽取答案）。
+        """
+        judger = self.resolve_judger(sample_dataset)
+        answer_type = self.resolve_answer_type(answer_type, sample_dataset)
+        return self._parse_output(raw, gold_answer, answer_type, judger=judger)
 
     # ---- 核心运行 ----
     def run(
@@ -750,17 +810,8 @@ class TaskLM:
                           时按此标签逐题选择格式指令与判分器；单数据集/空标签
                           时忽略，行为与旧版一致。
         """
-        fmt = self.dataset_formats.get(sample_dataset, "") if sample_dataset else ""
-        judger = self.dataset_judgers.get(sample_dataset) if sample_dataset else None
-        if judger is None:
-            judger = self.judger
-        if not fmt:
-            fmt = self.dataset_format
-        if answer_type is None:
-            answer_type = (self.dataset_answer_types.get(sample_dataset, "")
-                           if sample_dataset else "") or self.dataset_answer_type
-        few_shot = "\n".join(e.to_prompt_str() for e in (context_examples or []))
-        system_prompt = self._assemble_system_prompt(few_shot, fmt)
+        answer_type = self.resolve_answer_type(answer_type, sample_dataset)
+        few_shot = self._few_shot_text(context_examples)
         # 记录附加上下文，供反思分析
         ctx = {"strategy_version": self.strategy.version,
                "n_examples": len(context_examples or []),
@@ -768,9 +819,12 @@ class TaskLM:
                "answer_type": answer_type,
                "gold_answer": gold_answer or "",
                "dataset": sample_dataset}
-        raw = self._call_llm(system_prompt, problem)
-        answer, correct = self._parse_output(raw, gold_answer, answer_type,
-                                             judger=judger)
+        # 请求计数：发送前 +1（按尝试次数计，RL 采样口径用）
+        self.n_calls += 1
+        messages = self.render_messages(problem, context_examples, sample_dataset)
+        raw = self._call_llm(messages[0]["content"], messages[1]["content"])
+        answer, correct = self.judge_output(raw, gold_answer, answer_type,
+                                            sample_dataset)
         return Trace(problem=problem, trajectory=raw,
                      result=Result(answer=answer, correct=correct), context=ctx)
 
@@ -1013,7 +1067,7 @@ class TaskLM:
 
         有 key 时让 LLM 改写当前策略；无 key 时占位拼接。
         """
-        c = _get_task_client()
+        c = self._get_client()
         out: list[Strategy] = []
         if c.is_real:
             for i in range(candidates):

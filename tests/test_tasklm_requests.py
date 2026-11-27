@@ -5,6 +5,8 @@ capture() 在当前代码上重跑全部基准用例，与改代码前采集的
 tests/fixtures/tasklm_requests.json 逐条比对：请求序列或结果有任何
 偏差都会让本测试失败——RL 模式的改动不得破坏 RL_MODE=off 的行为。
 """
+from __future__ import annotations
+
 import io, json, os, sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")

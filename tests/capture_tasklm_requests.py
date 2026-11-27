@@ -5,6 +5,8 @@
 tests/fixtures/tasklm_requests.json 并入库。之后对 TaskLM 的每一处改动
 都由 test_tasklm_requests.py 拿它逐条比对。
 """
+from __future__ import annotations
+
 import io, json, os, sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
