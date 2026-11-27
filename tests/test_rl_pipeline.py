@@ -124,3 +124,56 @@ assert completion_text([{"role": "assistant", "content": "ab"}]) == "ab"
 assert completion_text([{"role": "assistant", "content": [
     {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]) == "ab"
 print("rl data + reward: OK")
+
+# ---------------------------------------------------------------------------
+# 任务 5：TRL 的参数和调用
+# ---------------------------------------------------------------------------
+
+from types import SimpleNamespace
+from sro.rl.trainer import ALGORITHM_KEYS, PROTECTED_KEYS, algorithm_record, build_grpo_kwargs
+
+def fresh(**over):
+    """Config.load() 每次都新建对象，不碰 get_config() 的单例，所以各段测试互不污染。"""
+    c = Config.load()
+    for k, v in over.items():
+        setattr(c, k, v)
+    return c
+
+kw = build_grpo_kwargs(fresh(), seed=7, output_dir="out", max_model_len=1024)
+assert kw["max_steps"] == 20 and kw["num_generations"] == 8 and kw["seed"] == 7
+assert kw["per_device_train_batch_size"] == 8 and kw["gradient_accumulation_steps"] == 8
+assert kw["per_device_train_batch_size"] * kw["gradient_accumulation_steps"] == 8 * 8   # 每步 64 次采样
+assert kw["chat_template_kwargs"] == {"enable_thinking": False}
+assert (kw["loss_type"], kw["beta"], kw["num_iterations"]) == ("dapo", 0.0, 1)
+assert (kw["learning_rate"], kw["temperature"], kw["max_completion_length"]) == (2e-5, 1.0, 512)
+assert kw["lr_scheduler_type"] == "constant" and kw["warmup_steps"] == 0
+assert kw["use_vllm"] is True and kw["vllm_mode"] == "colocate"
+assert kw["vllm_max_model_length"] == 1024 and kw["vllm_gpu_memory_utilization"] == 0.25
+assert kw["report_to"] == [] and kw["save_strategy"] == "no" and kw["output_dir"] == "out"
+assert "max_prompt_length" not in kw          # TRL 1.19 没有这个字段
+
+kw = build_grpo_kwargs(fresh(rl_use_vllm=False), seed=7, output_dir="out", max_model_len=None)
+assert kw["use_vllm"] is False and "vllm_max_model_length" not in kw
+
+kw = build_grpo_kwargs(fresh(rl_grpo_overrides={"epsilon_high": 0.28, "scale_rewards": "batch"}),
+                       seed=7, output_dir="out", max_model_len=1024)
+assert kw["epsilon_high"] == 0.28 and kw["scale_rewards"] == "batch"
+
+for key in sorted(PROTECTED_KEYS):
+    try:
+        build_grpo_kwargs(fresh(rl_grpo_overrides={key: 1}), seed=7, output_dir="out", max_model_len=1024)
+        rejected = ""
+    except ValueError as e:
+        rejected = str(e)
+    assert "RL_GRPO_OVERRIDES" in rejected and key in rejected, key
+
+try:
+    build_grpo_kwargs(fresh(rl_grpo_overrides=[1, 2]), seed=7, output_dir="out", max_model_len=1024)
+    rejected = ""
+except ValueError as e:
+    rejected = str(e)
+assert "RL_GRPO_OVERRIDES" in rejected        # 不是 JSON 对象的透传，加载阶段没拦，在这里拦
+
+ns = SimpleNamespace(**{k: i for i, k in enumerate(ALGORITHM_KEYS)}, other="x")
+assert algorithm_record(ns) == {k: i for i, k in enumerate(ALGORITHM_KEYS)}
+print("rl trainer kwargs: OK")
