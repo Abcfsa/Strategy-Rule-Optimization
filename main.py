@@ -296,12 +296,12 @@ def _default_output_dir(dataset: str) -> str:
 
 
 def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir,
-                    skip_initial_baseline, seed) -> None:
+                    skip_initial_baseline, seed, run_params) -> None:
     """rl_only 模式的整个流程：RL 阶段 → 单端点四轮评测 → 落盘。
 
-    run_params 按实际跑的记录：n_train/n_test 用实际样本数，n_val/n_iters
-    记 0（RL 不用 val、没有 SRO 迭代轮），test_no_pattern_rerun 恒 True
-    （三轮对照总是跑）；gepa_split 用 .env 值（引擎不保存该开关）。
+    run_params 由 run_dataset 用与 off 路径同一份取值构造（请求的
+    n_train/n_val/n_test 配额、实际收到的开关，test_no_pattern_rerun
+    钉 True——三轮对照总是跑），这里原样使用、不再改写。
     """
     # sro.rl.pipeline 只在这里导入：RL_MODE=off 的进程不引入 trl/peft/vllm
     from sro.rl.pipeline import run_rl_only, rl_summary_block
@@ -312,10 +312,6 @@ def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir
                      cfg=cfg, seed=seed, run_dir=os.path.join(output_dir, "rl"),
                      skip_initial_baseline=skip_initial_baseline,
                      run_phase2=run_phase2)
-    run_params = _run_params(len(train), 0, len(eval_set), eval_name, 0, seed,
-                             engine.dynamic_learning, engine.test_use_patterns,
-                             True, engine.evo_mode, engine.train_retrieve_ctx,
-                             cfg.gepa_split, engine)
     _save_outputs(Path(output_dir), dataset, cfg, run_params, [], rl.standard,
                   engine, initial_baseline=rl.initial_baseline,
                   no_pattern_rerun=rl.strategy_only,
@@ -408,10 +404,15 @@ def run_dataset(
     )
     engine.set_dataset(dataset, gepa_split=gepa_split)   # inject the matching grader
 
-    # rl_only：RL 阶段 + 单端点四轮评测，不走下面的 SRO 两阶段循环
+    # rl_only：RL 阶段 + 单端点四轮评测，不走下面的 SRO 两阶段循环。
+    # run_params 与 off 路径同一份取值（请求的配额、实际收到的开关），
+    # 只有 test_no_pattern_rerun 钉成 True：三轮对照在 RL 模式下总是跑。
     if cfg.rl_mode != "off":
+        run_params = _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
+                                 dynamic_learning, test_use_patterns, True,
+                                 evo_mode, train_retrieve_ctx, gepa_split, engine)
         _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name,
-                        output_dir, skip_initial_baseline, seed)
+                        output_dir, skip_initial_baseline, seed, run_params)
         return
 
     # Phase 0：初始 prompt 基线（策略=初始版本、KB=空时硬答 val）。
