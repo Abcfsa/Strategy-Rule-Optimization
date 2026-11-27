@@ -12,6 +12,7 @@ _OpenAIClient 仅在 TYPE_CHECKING 与 make_client 函数体内导入。
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -35,12 +36,15 @@ class ServeSpec:
 
     model_path: str
     port: int
+    # vLLM 自管的显存占比：训练进程释放显存之后，评测服务器能拿到的
+    # 份额（vLLM 默认 0.9；训练后起不来服务器时调小 RL_EVAL_GPU_MEM_UTIL）
+    gpu_memory_utilization: float = 0.9
     adapter_dir: Optional[str] = None
     lora_rank: int = 16
 
 
 class EndpointStartupError(RuntimeError):
-    """vLLM 服务启动失败（进程提前退出或健康检查超时）。"""
+    """vLLM 服务启动失败（进程提前退出、健康检查超时或端点身份不对）。"""
 
 
 def build_serve_command(spec: ServeSpec,
@@ -48,11 +52,13 @@ def build_serve_command(spec: ServeSpec,
     """拼 vllm serve 的完整命令行。
 
     program 默认 [sys.executable, "-m", "vllm.entrypoints.cli.main"]。
-    仅当 spec.adapter_dir 非空时追加 LoRA 的三个参数；--max-lora-rank
-    总是显式传（vLLM 默认 16，但以 spec 为准，不随 vLLM 版本漂移）。
+    --gpu-memory-utilization 总是显式传（vLLM 默认 0.9，但以 spec 为准，
+    不随 vLLM 版本漂移）；仅当 spec.adapter_dir 非空时追加 LoRA 的三个
+    参数；--max-lora-rank 同理（vLLM 默认 16，但以 spec 为准）。
     """
     cmd = list(program) if program is not None else list(_DEFAULT_PROGRAM)
     cmd += ["serve", spec.model_path, "--port", str(spec.port),
+            "--gpu-memory-utilization", f"{spec.gpu_memory_utilization:g}",
             "--served-model-name", BASE_MODEL_NAME]
     if spec.adapter_dir:
         cmd += ["--enable-lora", "--lora-modules",
@@ -62,16 +68,20 @@ def build_serve_command(spec: ServeSpec,
 
 
 def _read_log_tail(log_path: Optional[str], limit: int = 2000) -> str:
-    """读日志末尾 limit 个字符（启动失败时放进报错信息帮人定位）。
+    """读日志末尾 limit 个字节（启动失败时放进报错信息帮人定位）。
 
-    路径未给或文件暂不可读时返回占位说明，不掩盖真正的启动错误。
+    只 seek 到文件尾部读末段：启动失败的日志可能有几百 MB，整读既慢
+    又占内存。路径未给或文件暂不可读时返回占位说明，不掩盖真正的
+    启动错误。
     """
     if not log_path:
         return "<no log path given>"
     try:
         with open(log_path, "rb") as f:
-            data = f.read()
-        return data.decode("utf-8", errors="replace")[-limit:]
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            return f.read().decode("utf-8", errors="replace")
     except OSError as e:
         return f"<log unreadable: {e}>"
 
@@ -111,24 +121,34 @@ def wait_until_ready(is_ready: Callable[[], bool],
 class VllmEndpoint:
     """一个 vllm serve 子进程的生命周期（上下文管理器）。
 
-    start：打开日志文件 → popen 拉起子进程（stdout/stderr 都进日志）→
-    轮询 /health 直到 200。启动失败时先清理（子进程还活着就终止、关
-    日志句柄）再把 EndpointStartupError 原样抛出，不留孤儿进程和游离
-    句柄。stop：terminate → wait(60) → 超时 kill → wait，然后关日志；
-    可安全地重复调用。__exit__ 不吞异常。
+    start：先探端口（已有服务器在答就直接拒绝，见下）→ 打开日志文件 →
+    popen 拉起子进程（stdout/stderr 都进日志）→ 轮询 /health 直到 200 →
+    核对 /v1/models 里确实有本端点的模型名。vLLM 只在启动末尾才绑定
+    HTTP 端口：若端口上已有一个健康服务器（默认 8000 正是用户平时用
+    的端口），第一轮 /health 轮询会打到旧服务器上，评测跟着打到 404
+    或残留的旧 LoRA 权重上——所以起服前探一次、起服后核一次身份。
+    启动失败时先清理（子进程还活着就终止、关日志句柄）再把
+    EndpointStartupError 原样抛出，不留孤儿进程和游离句柄。
+    stop：terminate → wait(60) → 超时 kill → wait，然后关日志；可安全
+    地重复调用。__exit__ 不吞 with 体里已有的异常（stop 自身失败时
+    只告警，让原始异常继续传）。
     """
 
     def __init__(self, spec: ServeSpec, log_path: str, *,
                  startup_timeout: float = 1800.0,
                  poll_interval: float = 2.0,
                  popen: Optional[Callable[..., Any]] = None,
-                 http_get: Optional[Callable[[str], Optional[int]]] = None) -> None:
+                 http_get: Optional[Callable[[str], Optional[int]]] = None,
+                 http_get_json: Optional[Callable[[str], Optional[dict]]] = None
+                 ) -> None:
         self.spec = spec
         self.log_path = log_path
         self.startup_timeout = startup_timeout
         self.poll_interval = poll_interval
         self._popen = popen if popen is not None else subprocess.Popen
         self._http_get = http_get if http_get is not None else self._default_http_get
+        self._http_get_json = (http_get_json if http_get_json is not None
+                               else self._default_http_get_json)
         self.base_url = f"http://127.0.0.1:{spec.port}"
         self._proc: Optional[subprocess.Popen] = None
         self._log_file = None
@@ -145,8 +165,24 @@ class VllmEndpoint:
         except Exception:
             return None
 
+    @staticmethod
+    def _default_http_get_json(url: str) -> Optional[dict]:
+        """GET 一个 URL 返回解析后的 JSON；任何失败返回 None。"""
+        try:
+            import httpx  # 函数体内导入：本模块不硬依赖 httpx
+            return httpx.get(url, timeout=10.0).json()
+        except Exception:
+            return None
+
     def start(self) -> None:
-        """拉起 vllm serve 并等到 /health 返回 200。"""
+        """拉起 vllm serve，等到 /health 返回 200 并核对模型名。"""
+        # 起服前先探端口：已有任何东西在答 /health 就拒绝启动（vLLM 绑定
+        # 端口在启动末尾，健康轮询分不清新服务器和残留的旧服务器）
+        if self._http_get(self.base_url + "/health") is not None:
+            raise EndpointStartupError(
+                f"port {self.spec.port} already has a server answering HTTP "
+                "requests; stop it or choose another port via RL_PORT / "
+                "--rl-port before starting the evaluation endpoint")
         cmd = build_serve_command(self.spec)
         self._log_file = open(self.log_path, "w", encoding="utf-8")
         try:
@@ -159,9 +195,37 @@ class VllmEndpoint:
                 poll_interval=self.poll_interval,
                 log_path=self.log_path,
             )
+            self._verify_served_models()
         except BaseException:
             self._cleanup()
             raise
+
+    def _verify_served_models(self) -> None:
+        """核对 /v1/models 里确实有本端点该有的模型名。
+
+        /health 为 200 只说明"这个端口有个服务器"，可能是没停干净的
+        旧进程（抢在新服务器绑定端口之前答了轮询）。基座名必须在；
+        配置了 adapter 时 LoRA 名也必须在。缺谁就抛 EndpointStartupError
+        点名（start 的 except 会先停掉子进程再抛）。
+        """
+        payload = self._http_get_json(self.base_url + "/v1/models")
+        served = set()
+        if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+            for item in payload["data"]:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    served.add(item["id"])
+        required = [BASE_MODEL_NAME]
+        if self.spec.adapter_dir:
+            required.append(LORA_MODEL_NAME)
+        missing = [name for name in required if name not in served]
+        if missing:
+            raise EndpointStartupError(
+                f"vllm serve on port {self.spec.port} is up but does not "
+                f"serve {', '.join(missing)} (served: "
+                f"{', '.join(sorted(served)) or 'none'}); probably not the "
+                "server this run started; log: "
+                f"{self.log_path or '<not captured>'}\n"
+                f"{_read_log_tail(self.log_path)}")
 
     def stop(self) -> None:
         """终止子进程并关日志句柄；重复调用安全。"""
@@ -210,5 +274,16 @@ class VllmEndpoint:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.stop()
+        """停服；stop 失败时看 with 体里有没有异常正在传。
+
+        with 体已有异常（exc_type 非 None）：stop 的失败只打一行告警，
+        不顶掉原始异常；没有异常在传：stop 的失败原样抛出。
+        """
+        try:
+            self.stop()
+        except Exception as e:
+            if exc_type is not None:
+                print(f"[WARN] failed to stop vllm serve cleanly: {e}")
+                return None
+            raise
         return None

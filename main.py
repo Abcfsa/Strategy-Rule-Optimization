@@ -641,6 +641,16 @@ def build_parser(cfg) -> argparse.ArgumentParser:
     parser.add_argument("--rl-port", type=int, default=None,
                         help="port for the evaluation vllm serve endpoint "
                              "(default from .env: RL_PORT)")
+    parser.add_argument("--rl-eval-gpu-mem-util", type=float, default=None,
+                        help="GPU memory fraction for the evaluation vllm serve "
+                             "endpoint; lower it only if the server cannot start "
+                             "after training (default from .env: "
+                             "RL_EVAL_GPU_MEM_UTIL)")
+    parser.add_argument("--rl-vllm", dest="rl_use_vllm",
+                        action="store_true", default=None,
+                        help="train with vLLM sampling; the positive counterpart "
+                             "of --rl-no-vllm, overriding RL_USE_VLLM=false "
+                             "from .env")
     parser.add_argument("--rl-no-vllm", dest="rl_use_vllm",
                         action="store_false", default=None,
                         help="train with transformers generation instead of vLLM "
@@ -656,7 +666,8 @@ def _apply_rl_overrides(cfg, args) -> None:
     for name in ("rl_mode", "rl_model_path", "rl_steps", "rl_prompts_per_step",
                  "rl_group_size", "rl_learning_rate", "rl_lora_rank",
                  "rl_max_completion_tokens", "rl_temperature", "rl_beta",
-                 "rl_loss_type", "rl_use_vllm", "rl_port"):
+                 "rl_loss_type", "rl_use_vllm", "rl_port",
+                 "rl_eval_gpu_mem_util"):
         value = getattr(args, name, None)
         if value is not None:
             setattr(cfg, name, value)

@@ -70,9 +70,15 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
 注意事项：
 
 - RL 模式下评测端点（`vllm serve`）由程序自己起停，运行期间不要在
-  同一张 GPU 上另起其他 vLLM。
+  同一张 GPU 上另起其他 vLLM；评测服务器若因显存不足起不来，先看
+  日志里的 `[RL] GPU memory after training: ...` 一行确认训练显存
+  已释放，再调低 `--rl-eval-gpu-mem-util`（默认 0.9）。
 - `TASK_MODEL` 在 RL 模式下不生效：任务模型就是 `RL_MODEL_PATH` 指定的
   本地模型（反思模型仍走平时的端点）。
+- `rl` 块里的 `gpu_seconds` 只计训练调用；RL 模式下的标准评测仍走平时
+  的流程，开着 patterns 和动态学习时每道答错的测试题都会触发一次反思
+  模型调用，不计入 RL 采样数。
+- RL 模式下所有评测一律关思考，不受 `TASK_ENABLE_THINKING` 影响。
 - `RL_GRPO_OVERRIDES` 可透传额外的 `GRPOConfig` 字段；决定采样预算和
   思考开关的键会被拒绝（`max_steps`、`generation_batch_size`、
   `steps_per_generation`、`num_generations`、`per_device_train_batch_size`、

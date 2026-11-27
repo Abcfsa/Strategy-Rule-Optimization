@@ -7,9 +7,11 @@ RL 训练结束后只起一个 vllm serve：同一份基座权重以 BASE_MODEL_
 同一端点上跑，省掉一次起停。
 
 评测期间临时替换 task_lm 的 client 与 model（Phase 0 用基座名，其余
-三轮用 LoRA 名），finally 里恢复；空策略对照由 run_eval_with_empty_
-strategy 单独负责策略文本的保存与恢复。采样口径按 TaskLM.n_calls 的
-段前后差值统计（全局约束）。
+三轮用 LoRA 名），并按全局约束把 enable_thinking 关成 False、
+thinking_budget 关成 0（RL 模式的评测一律不思考，与训练侧同口径），
+finally 里一并恢复；空策略对照由 run_eval_with_empty_strategy 单独
+负责策略文本的保存与恢复。采样口径按 TaskLM.n_calls 的段前后差值
+统计（全局约束）。
 
 phase_fn / endpoint_factory 默认取模块级名字（run_rl_phase /
 VllmEndpoint），且在函数体内解析——测试替换本模块的同名属性即可生效。
@@ -72,6 +74,7 @@ class RLOnlyResult:
     empty_strategy: list[dict]              # 单遍、空策略（LoRA 权重）
     samples: dict[str, int]                 # 各段评测的 n_calls 差值
     served_names: dict[str, str]            # 端点上基座 / LoRA 的模型名
+    n_train_pool: int                       # 训练池题数（len(train)，进 budget.train_pool）
 
 
 def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *,
@@ -107,9 +110,12 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
     # 2. RL 阶段（训练），产出 adapter
     phase = phase_fn(engine, train, cfg, dataset=dataset, seed=seed, run_dir=run_dir)
 
-    # 3. 单端点：同一份基座权重挂 LoRA 适配器，两个名字对外服务
+    # 3. 单端点：同一份基座权重挂 LoRA 适配器，两个名字对外服务。
+    #    显存占比单独可调：训练进程释放显存后服务器能拿到的份额
+    #    （RL_EVAL_GPU_MEM_UTIL，起不来服务器时调小）
     spec = ServeSpec(model_path=cfg.rl_model_path, port=cfg.rl_port,
-                     adapter_dir=phase.adapter_dir, lora_rank=cfg.rl_lora_rank)
+                     adapter_dir=phase.adapter_dir, lora_rank=cfg.rl_lora_rank,
+                     gpu_memory_utilization=cfg.rl_eval_gpu_mem_util)
     samples: dict[str, int] = {"sro": 0}    # rl_only 没有 SRO 阶段
     initial_baseline: Optional[list[dict]] = None
     standard: Optional[list[dict]] = None
@@ -118,7 +124,13 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
     with endpoint_factory(spec, os.path.join(run_dir, "vllm_serve.log")) as ep:
         task_lm = engine.task_lm
         saved_client, saved_model = task_lm.client, task_lm.model
+        saved_thinking = (task_lm.enable_thinking, task_lm.thinking_budget)
         task_lm.client = ep.make_client()
+        # RL 模式的评测一律关思考（全局约束，与训练侧的
+        # enable_thinking=False 同口径），不受 .env 的
+        # TASK_ENABLE_THINKING / TASK_THINKING_BUDGET 影响
+        task_lm.enable_thinking = False
+        task_lm.thinking_budget = 0
         try:
             # Phase 0：基座权重 + 起始策略（基座不可变，训练后评 == 训练前评）
             if not skip_initial_baseline:
@@ -147,6 +159,7 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
         finally:
             task_lm.client = saved_client
             task_lm.model = saved_model
+            task_lm.enable_thinking, task_lm.thinking_budget = saved_thinking
 
     return RLOnlyResult(
         phase=phase,
@@ -156,6 +169,7 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
         empty_strategy=empty_strategy,
         samples=samples,
         served_names={"base": BASE_MODEL_NAME, "rl": LORA_MODEL_NAME},
+        n_train_pool=len(train),
     )
 
 
@@ -182,6 +196,7 @@ def rl_summary_block(result: RLOnlyResult, cfg: Config) -> dict:
             "prompts_per_step": cfg.rl_prompts_per_step,
             "group_size": cfg.rl_group_size,
             "rollouts": phase.rollouts,
+            "train_pool": result.n_train_pool,
         },
         "samples": result.samples,
         "adapter_dir": phase.adapter_dir,

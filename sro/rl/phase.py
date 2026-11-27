@@ -50,7 +50,19 @@ def run_rl_phase(engine, train: list[TrainSample], cfg: Config, *,
 
     dataset 只作调用方的记账信息传入（每行的数据集标签来自样本本身），
     函数体不使用。engine.task_lm.strategy 不在这里改动。
+
+    训练池为空直接抛 ValueError；池子小于 RL_PROMPTS_PER_STEP 时打一行
+    [WARN]（GRPO 的 generation batch 靠重复采样补齐，同一道题会在一步
+    里出现多次，组内优势照样可比，但用户应当知情）。
     """
+    if not train:
+        raise ValueError(
+            "run_rl_phase: train is empty; an RL phase needs at least one "
+            "training sample (check the train split / quotas)")
+    if len(train) < cfg.rl_prompts_per_step:
+        print(f"[WARN] train pool ({len(train)}) is smaller than "
+              f"RL_PROMPTS_PER_STEP ({cfg.rl_prompts_per_step}); the same "
+              "prompt will appear more than once in a generation batch")
     if train_fn is None:
         # 真实训练器在函数体内导入（重依赖不进模块级）；绑定到别名，
         # 避免遮蔽同名参数 train。

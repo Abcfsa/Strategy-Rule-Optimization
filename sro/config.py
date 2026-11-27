@@ -109,6 +109,7 @@ DEFAULTS = {
     "RL_LOSS_TYPE": "dapo",
     "RL_USE_VLLM": "true",          # 训练时用 vLLM 采样；false=transformers 生成
     "RL_VLLM_GPU_MEM_UTIL": "0.25", # 训练进程里 vLLM 的显存占比
+    "RL_EVAL_GPU_MEM_UTIL": "0.9",  # 评测端点（vllm serve）的显存占比
     "RL_PORT": "8000",              # 评测端点的端口
     "RL_GRPO_OVERRIDES": "{}",      # JSON，透传给 GRPOConfig
 }
@@ -211,6 +212,7 @@ class Config:
     rl_loss_type: str = "dapo"
     rl_use_vllm: bool = True        # 训练时用 vLLM 采样；False=transformers 生成
     rl_vllm_gpu_mem_util: float = 0.25  # 训练进程里 vLLM 的显存占比
+    rl_eval_gpu_mem_util: float = 0.9   # 评测端点（vllm serve）的显存占比
     rl_port: int = 8000             # 评测端点的端口
     rl_grpo_overrides: dict = field(default_factory=dict)  # 透传给 GRPOConfig
 
@@ -307,6 +309,7 @@ class Config:
             rl_loss_type=g("RL_LOSS_TYPE"),
             rl_use_vllm=_parse_bool(g("RL_USE_VLLM")),
             rl_vllm_gpu_mem_util=float(g("RL_VLLM_GPU_MEM_UTIL")),
+            rl_eval_gpu_mem_util=float(g("RL_EVAL_GPU_MEM_UTIL")),
             rl_port=int(g("RL_PORT")),
             rl_grpo_overrides=_parse_grpo_overrides(g("RL_GRPO_OVERRIDES")),
         )
@@ -358,6 +361,8 @@ class Config:
                 "RL_BETA: must be >= 0 (0 disables the reference model)")
         if not 0 < self.rl_vllm_gpu_mem_util < 1:
             raise ValueError("RL_VLLM_GPU_MEM_UTIL: must be in (0, 1)")
+        if not 0 < self.rl_eval_gpu_mem_util < 1:
+            raise ValueError("RL_EVAL_GPU_MEM_UTIL: must be in (0, 1)")
         if not 1024 <= self.rl_port <= 65535:
             raise ValueError("RL_PORT: must be in [1024, 65535]")
 

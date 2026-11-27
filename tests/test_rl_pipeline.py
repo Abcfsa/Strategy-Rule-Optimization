@@ -70,6 +70,8 @@ assert "RL_PROMPTS_PER_STEP" in rl_error(rl_prompts_per_step=0)
 assert "RL_LEARNING_RATE" in rl_error(rl_learning_rate=0)
 assert "RL_PORT" in rl_error(rl_port=80)
 assert "RL_MODE" in rl_error(rl_mode="rlonly")   # 拼错的模式值不能静默走 RL 路径
+assert cfg.rl_eval_gpu_mem_util == 0.9           # 评测端点的显存占比默认 0.9
+assert "RL_EVAL_GPU_MEM_UTIL" in rl_error(rl_eval_gpu_mem_util=1.5)
 print("rl config: OK")
 
 # ---------------------------------------------------------------------------
@@ -182,17 +184,22 @@ print("rl trainer kwargs: OK")
 # 任务 6：评测端点的起停
 # ---------------------------------------------------------------------------
 
-import dataclasses, sys
+import contextlib, dataclasses, sys
 from sro.rl.serving import (EndpointStartupError, ServeSpec, VllmEndpoint, build_serve_command,
                             wait_until_ready)
 
 spec = ServeSpec(model_path="/m/Qwen3-1.7B", port=8123, adapter_dir="/r/adapter", lora_rank=16)
 assert build_serve_command(spec, program=["vllm"]) == [
     "vllm", "serve", "/m/Qwen3-1.7B", "--port", "8123",
+    "--gpu-memory-utilization", "0.9",
     "--served-model-name", "qwen3-rl-base",
     "--enable-lora", "--lora-modules", "qwen3-rl-lora=/r/adapter", "--max-lora-rank", "16"]
 plain = build_serve_command(dataclasses.replace(spec, adapter_dir=None), program=["vllm"])
 assert "--enable-lora" not in plain and not any("qwen3-rl-lora=" in a for a in plain)
+# --gpu-memory-utilization 紧跟 --port 对之后（base-only 与 LoRA 两个变体都是）
+assert plain[plain.index("--port") + 2:plain.index("--port") + 4] == ["--gpu-memory-utilization", "0.9"]
+custom = build_serve_command(dataclasses.replace(spec, gpu_memory_utilization=0.6), program=["vllm"])
+assert custom[custom.index("--port") + 2:custom.index("--port") + 4] == ["--gpu-memory-utilization", "0.6"]
 assert build_serve_command(spec)[:4] == [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve"]
 
 clock, sleeps = [0.0], []
@@ -232,8 +239,20 @@ class FakeProc:
         pass
 
 proc = FakeProc()
+# 有状态 http 假件：第一次调用（起服前的端口探测）答 None=端口无人占，
+# 之后的调用（/health 轮询）答 200
+class SeqHttp:
+    def __init__(self):
+        self.calls = []
+    def __call__(self, url):
+        self.calls.append(url)
+        return None if len(self.calls) == 1 else 200
+
+MODELS_OK = {"data": [{"id": "qwen3-rl-base"}, {"id": "qwen3-rl-lora"}]}
+
 ep = VllmEndpoint(spec, log_path=os.path.join(tmp, "serve.log"), startup_timeout=60,
-                  popen=lambda cmd, stdout, stderr: proc, http_get=lambda url: 200)
+                  popen=lambda cmd, stdout, stderr: proc, http_get=SeqHttp(),
+                  http_get_json=lambda url: MODELS_OK)
 try:
     with ep:
         assert ep.base_url == "http://127.0.0.1:8123"
@@ -242,6 +261,48 @@ except RuntimeError:
     pass
 assert proc.terminated                      # with 块里抛异常也要停掉子进程
 assert ep.make_client().backend == "vllm"
+
+# (1) 端口上已有服务器在答 /health：不拉子进程，报错点名端口
+occupied_proc, launched = FakeProc(), []
+try:
+    VllmEndpoint(spec, log_path=os.path.join(tmp, "occupied.log"),
+                 popen=lambda cmd, stdout, stderr: launched.append(cmd) or occupied_proc,
+                 http_get=lambda url: 200,
+                 http_get_json=lambda url: MODELS_OK).start()
+    occupied = ""
+except EndpointStartupError as e:
+    occupied = str(e)
+assert not launched and "8123" in occupied and "already" in occupied
+
+# (2) 服务器起了但 /v1/models 缺 LoRA 名：报错点名缺的模型，子进程被终止
+missing_proc = FakeProc()
+try:
+    VllmEndpoint(spec, log_path=os.path.join(tmp, "missing.log"),
+                 popen=lambda cmd, stdout, stderr: missing_proc, http_get=SeqHttp(),
+                 http_get_json=lambda url: {"data": [{"id": "qwen3-rl-base"}]}).start()
+    missing = ""
+except EndpointStartupError as e:
+    missing = str(e)
+assert "qwen3-rl-lora" in missing and missing_proc.terminated
+
+# (3) with 体抛异常时 stop() 自己也炸：原始异常照传，stop 的错误只告警
+boom_proc = FakeProc()
+def _bad_terminate():
+    raise RuntimeError("stop boom")
+boom_proc.terminate = _bad_terminate
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    try:
+        with VllmEndpoint(spec, log_path=os.path.join(tmp, "boom.log"),
+                          popen=lambda cmd, stdout, stderr: boom_proc, http_get=SeqHttp(),
+                          http_get_json=lambda url: MODELS_OK):
+            raise ValueError("body boom")
+        body_exc = ""
+    except ValueError as e:
+        body_exc = str(e)
+    except RuntimeError as e:               # stop 的错误若顶掉了会落到这里
+        body_exc = f"REPLACED by RuntimeError: {e}"
+assert body_exc == "body boom" and "stop boom" in buf.getvalue()
 print("rl serving: OK")
 
 # ---------------------------------------------------------------------------
@@ -355,7 +416,8 @@ block = rl_summary_block(res, cfg)
 assert list(block) == ["mode", "model_path", "served_names", "algorithm", "budget", "samples", "adapter_dir", "final_reward", "gpu_seconds", "accuracy"]
 assert block["mode"] == "rl_only" and block["model_path"] == "/m/Qwen3-1.7B"
 assert block["accuracy"] == {"initial": 2 / 3, "standard": 2 / 3, "strategy_only": 2 / 3, "empty_strategy": 2 / 3}
-assert block["budget"] == {"steps": 20, "prompts_per_step": 8, "group_size": 8, "rollouts": 1280}
+assert block["budget"] == {"steps": 20, "prompts_per_step": 8, "group_size": 8, "rollouts": 1280,
+                          "train_pool": 9}
 assert block["samples"] == res.samples and block["algorithm"] == {"loss_type": "dapo"}
 assert block["adapter_dir"] == "/r/adapter" and block["final_reward"] == 0.5 and block["gpu_seconds"] == 1.0
 
@@ -481,4 +543,105 @@ c = fresh()
 m._apply_rl_overrides(c, args)
 assert (c.rl_mode, c.rl_steps, c.rl_use_vllm) == ("rl_only", 3, False) and c.rl_group_size == 8
 D.load = saved_load
+
+# --rl-vllm 是 --rl-no-vllm 的正向开关；--rl-eval-gpu-mem-util 能到达配置
+args = m.build_parser(fresh()).parse_args(
+    ["--dataset", "gsm8k", "--rl-mode", "rl_only", "--rl-vllm",
+     "--rl-eval-gpu-mem-util", "0.6"])
+assert args.rl_use_vllm is True and args.rl_eval_gpu_mem_util == 0.6
+c = fresh()
+c.rl_use_vllm, c.rl_eval_gpu_mem_util = False, 0.9    # 模拟 .env 里的值
+m._apply_rl_overrides(c, args)
+assert c.rl_use_vllm is True and c.rl_eval_gpu_mem_util == 0.6
 print("main rl mode: OK")
+
+# ---------------------------------------------------------------------------
+# 终审修复：RL 评测强制关思考（I2）/ phase 与 trainer 的空池守卫（b、c）/
+# release_training_memory（C1，本机无 CUDA 也须正常返回）
+# ---------------------------------------------------------------------------
+
+import sro.rl.trainer as T
+from sro.rl.trainer import release_training_memory
+
+# (i) RL 模式评测期间强制关思考，run_rl_only 返回与抛异常后都恢复。
+# 用全新引擎（build_engine 新建）：前面的 eng 挂着各段的假件，残留状态。
+eng2 = build_engine("gsm8k+math500", strategy="Be careful.")
+eng2.task_lm.enable_thinking, eng2.task_lm.thinking_budget = True, 512
+think_seen = []
+
+def spy_run(eval_set):
+    think_seen.append((eng2.task_lm.enable_thinking, eng2.task_lm.thinking_budget))
+    return [{"correct": True} for _ in eval_set]
+
+def spy_phase2(engine, eval_set, dataset, eval_name):
+    think_seen.append((engine.task_lm.enable_thinking, engine.task_lm.thinking_budget))
+    return [{"correct": True} for _ in eval_set], len(eval_set)
+
+eng2.run_initial_baseline = spy_run
+eng2.run_eval_no_patterns = spy_run
+cfg2 = fresh(rl_model_path="/m/Qwen3-1.7B", rl_port=8123)
+res2 = run_rl_only(eng2, train, eval_set, dataset="gsm8k", eval_name="test", cfg=cfg2,
+                   seed=7, run_dir=os.path.join(tmp, "fix"), skip_initial_baseline=False,
+                   run_phase2=spy_phase2, phase_fn=fake_phase, endpoint_factory=FakeEndpoint)
+assert len(think_seen) == 4 and all(t == (False, 0) for t in think_seen)   # 四轮评测全关
+assert res2.n_train_pool == 9
+assert (eng2.task_lm.enable_thinking, eng2.task_lm.thinking_budget) == (True, 512)
+
+think_seen.clear()
+def raising_spy(engine, eval_set, dataset, eval_name):
+    think_seen.append((engine.task_lm.enable_thinking, engine.task_lm.thinking_budget))
+    raise RuntimeError("think boom")
+try:
+    run_rl_only(eng2, train, eval_set, dataset="gsm8k", eval_name="test", cfg=cfg2, seed=7,
+                run_dir=os.path.join(tmp, "fix2"), skip_initial_baseline=False,
+                run_phase2=raising_spy, phase_fn=fake_phase, endpoint_factory=FakeEndpoint)
+    raised = ""
+except RuntimeError as e:
+    raised = str(e)
+assert raised == "think boom" and think_seen == [(False, 0), (False, 0)]
+assert (eng2.task_lm.enable_thinking, eng2.task_lm.thinking_budget) == (True, 512)
+
+# (ii) run_rl_phase：空训练池抛 ValueError；池小于每步题数打 [WARN]
+try:
+    run_rl_phase(eng2, [], cfg2, dataset="gsm8k", seed=7,
+                 run_dir=os.path.join(tmp, "fix_empty"), train_fn=fake_train)
+    empty_msg = ""
+except ValueError as e:
+    empty_msg = str(e)
+assert "train" in empty_msg
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    run_rl_phase(eng2, [train_cases[0]["sample"]], cfg2, dataset="gsm8k", seed=7,
+                 run_dir=os.path.join(tmp, "fix_small"), train_fn=fake_train)
+assert "[WARN]" in buf.getvalue() and "more than once" in buf.getvalue()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    run_rl_phase(eng2, train, cfg2, dataset="gsm8k", seed=7,
+                 run_dir=os.path.join(tmp, "fix_full"), train_fn=fake_train)
+assert "[WARN]" not in buf.getvalue()        # 池子够大时不告警
+
+# (iii) trainer.train 空 rows 守卫在任何重依赖导入之前就抛 ValueError
+heavy = ("trl", "peft", "vllm", "datasets", "transformers", "torch", "httpx")
+before = {name for name in heavy if name in sys.modules}
+try:
+    T.train("/m/Qwen3-1.7B", [], lambda **kw: [], cfg2, seed=7,
+            run_dir=os.path.join(tmp, "fix_rows"))
+    rows_msg = ""
+except ValueError as e:
+    rows_msg = str(e)
+assert "rows" in rows_msg
+assert not ({name for name in heavy if name in sys.modules} - before)
+
+# (iv) release_training_memory：裸 trainer（vllm_generation=None）正常返回；
+# 带假引擎链时 engine_core.shutdown() 被调用
+class BareTrainer:
+    vllm_generation = None
+release_training_memory(BareTrainer())
+shutdown_calls = []
+core = SimpleNamespace(shutdown=lambda: shutdown_calls.append(1))
+chained = SimpleNamespace(
+    vllm_generation=SimpleNamespace(
+        llm=SimpleNamespace(llm_engine=SimpleNamespace(engine_core=core))))
+release_training_memory(chained)
+assert shutdown_calls == [1]
+print("final fix wave: OK")
