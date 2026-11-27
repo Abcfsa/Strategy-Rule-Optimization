@@ -94,6 +94,7 @@ def run_rl_phase(engine, train: list[TrainSample], cfg: Config, *,
     #    trl_log_history.json 单独存 log_history
     record = asdict(result)
     del record["log_history"]
+    record["max_prompt_tokens"] = outcome.max_prompt_tokens
     with open(os.path.join(run_dir, "rl_phase.json"), "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=1)
     with open(os.path.join(run_dir, "trl_log_history.json"), "w", encoding="utf-8") as f:

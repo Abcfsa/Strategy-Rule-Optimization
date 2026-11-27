@@ -283,4 +283,105 @@ for name in ("rollouts.jsonl", "prompts.jsonl", "rl_phase.json", "trl_log_histor
     assert os.path.isfile(os.path.join(run_dir, name)), name
 saved = json.load(open(os.path.join(run_dir, "rl_phase.json"), encoding="utf-8"))
 assert saved["rollouts"] == res.rollouts and saved["algorithm"] == {"loss_type": "dapo"}
+assert saved["max_prompt_tokens"] == 7
 print("rl phase: OK")
+
+# ---------------------------------------------------------------------------
+# 任务 8：rl_only 的编排
+# ---------------------------------------------------------------------------
+
+from sro import Strategy
+from sro.engine import _default_prompt
+from sro.rl.pipeline import rl_summary_block, run_eval_with_empty_strategy, run_rl_only, starting_strategy_text
+
+events, clients_seen = [], []
+class FakeEndpoint:
+    def __init__(self, spec, log_path):
+        self.spec = spec
+    def __enter__(self):
+        events.append(("serve", self.spec.model_path, self.spec.adapter_dir, self.spec.port))
+        return self
+    def __exit__(self, *exc):
+        events.append(("stop",))
+    def make_client(self):
+        return RecordingClient()               # 回复 "Answer: 42"
+
+def fake_phase(engine, train, cfg, *, dataset, seed, run_dir):
+    events.append(("phase", engine.task_lm.strategy.text, len(train)))
+    return phase_result(run_dir)
+
+def run_once(engine, eval_set):                # 每题真发一次请求，n_calls 才数得出来
+    model, text = engine.task_lm.model, engine.task_lm.strategy.text
+    out = [{"correct": engine.task_lm.run(s.problem, gold_answer=s.answer,
+                                          sample_dataset=s.dataset).result.correct} for s in eval_set]
+    events.append(("eval", model, text, tuple(r["correct"] for r in out)))
+    return out
+
+def fake_phase2(engine, eval_set, dataset, eval_name):
+    clients_seen.append(engine.task_lm.client)
+    out = run_once(engine, eval_set)
+    return out, sum(r["correct"] for r in out)
+
+eval_set = [TrainSample(f"q{i}", a, "numeric", "gsm8k") for i, a in enumerate(("42", "42", "41"))]
+train = [c["sample"] for c in train_cases]
+eng.run_initial_baseline = lambda eval_set: run_once(eng, eval_set)     # 实例属性不是绑定方法，要自己传 eng
+eng.run_eval_no_patterns = lambda eval_set: events.append(("single",)) or run_once(eng, eval_set)
+eng.evo_mode = "gepa"                       # 没有显式 initial_prompt → 起始策略是 _default_prompt()，非空
+D = _default_prompt()
+orig_client, orig_model = eng.task_lm.client, eng.task_lm.model
+cfg = fresh(rl_model_path="/m/Qwen3-1.7B", rl_port=8123)
+
+res = run_rl_only(eng, train, eval_set, dataset="gsm8k", eval_name="test", cfg=cfg, seed=7,
+                  run_dir=os.path.join(tmp, "run"), skip_initial_baseline=False,
+                  run_phase2=fake_phase2, phase_fn=fake_phase, endpoint_factory=FakeEndpoint)
+TTF = (True, True, False)
+assert events == [
+    ("phase", D, 9),
+    ("serve", "/m/Qwen3-1.7B", "/r/adapter", 8123),
+    ("eval", "qwen3-rl-base", D, TTF),       # Phase 0 用原始权重
+    ("eval", "qwen3-rl-lora", D, TTF),       # Phase 2 标准流程，用更新后的权重
+    ("single",), ("eval", "qwen3-rl-lora", D, TTF),     # 单遍、带策略
+    ("single",), ("eval", "qwen3-rl-lora", "", TTF),    # 单遍、空策略
+    ("stop",),
+]
+assert res.initial_baseline == [{"correct": True}, {"correct": True}, {"correct": False}]
+assert res.strategy_only == res.empty_strategy == res.initial_baseline
+assert res.samples == {"sro": 0, "initial_baseline": 3, "standard": 3, "strategy_only": 3, "empty_strategy": 3}
+assert res.served_names == {"base": "qwen3-rl-base", "rl": "qwen3-rl-lora"}
+assert clients_seen[0] is not orig_client and type(clients_seen[0]) is RecordingClient
+assert eng.task_lm.client is orig_client and eng.task_lm.model == orig_model   # 跑完恢复
+
+block = rl_summary_block(res, cfg)
+assert block["mode"] == "rl_only" and block["model_path"] == "/m/Qwen3-1.7B"
+assert block["accuracy"] == {"initial": 2 / 3, "standard": 2 / 3, "strategy_only": 2 / 3, "empty_strategy": 2 / 3}
+assert block["budget"] == {"steps": 20, "prompts_per_step": 8, "group_size": 8, "rollouts": 1280}
+assert block["samples"] == res.samples and block["algorithm"] == {"loss_type": "dapo"}
+assert block["adapter_dir"] == "/r/adapter" and block["final_reward"] == 0.5 and block["gpu_seconds"] == 1.0
+
+events.clear()
+res = run_rl_only(eng, train, eval_set, dataset="gsm8k", eval_name="test", cfg=cfg, seed=7,
+                  run_dir=os.path.join(tmp, "run2"), skip_initial_baseline=True,
+                  run_phase2=fake_phase2, phase_fn=fake_phase, endpoint_factory=FakeEndpoint)
+assert res.initial_baseline is None and res.samples["initial_baseline"] == 0
+assert not any(e[0] == "eval" and e[1] == "qwen3-rl-base" for e in events)
+assert rl_summary_block(res, cfg)["accuracy"]["initial"] is None
+
+# 起始提示规则
+def engine_with(prompt, mode):
+    e = build_engine("gsm8k", strategy=prompt or "")
+    e.initial_prompt, e.evo_mode = prompt, mode
+    return e
+assert starting_strategy_text(engine_with(None, "gepa"), "gepa") == _default_prompt()
+assert starting_strategy_text(engine_with(None, "npo"), "npo") == _default_prompt()
+assert starting_strategy_text(engine_with(None, "classic"), "classic") == ""
+assert starting_strategy_text(engine_with("Custom.", "gepa"), "gepa") == "Custom."
+
+# 空策略对照：抛异常也恢复策略
+eng.task_lm.strategy = Strategy(text="keep", version=3)
+eng.run_eval_no_patterns = lambda eval_set: (_ for _ in ()).throw(RuntimeError("x"))
+try:
+    run_eval_with_empty_strategy(eng, eval_set); raised = False
+except RuntimeError:
+    raised = True
+assert raised and eng.task_lm.strategy.text == "keep"
+print("rl pipeline: OK")
