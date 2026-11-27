@@ -243,3 +243,44 @@ except RuntimeError:
 assert proc.terminated                      # with 块里抛异常也要停掉子进程
 assert ep.make_client().backend == "vllm"
 print("rl serving: OK")
+
+# ---------------------------------------------------------------------------
+# 任务 7：一个 RL 阶段
+# ---------------------------------------------------------------------------
+
+from sro.rl.phase import RLPhaseResult, run_rl_phase
+from sro.rl.trainer import TrainOutcome
+
+seen = {}
+
+def fake_train(model_path, rows, reward_func, cfg, *, seed, run_dir):
+    """和 trainer.train 同签名、同返回类型，并顺手调一次奖励函数。"""
+    seen.update(model_path=model_path, n_rows=len(rows), seed=seed, run_dir=run_dir)
+    reward_func(prompts=[r["prompt"] for r in rows],
+                completions=[[{"role": "assistant", "content": "whatever"}]] * len(rows),
+                completion_ids=None, **{k: [r[k] for r in rows] for k in ("gold", "answer_type", "dataset")},
+                trainer_state=SimpleNamespace(global_step=1))
+    os.makedirs(os.path.join(run_dir, "adapter"))
+    return TrainOutcome(adapter_dir=os.path.join(run_dir, "adapter"), steps=cfg.rl_steps,
+                        rollouts=cfg.rl_steps * cfg.rl_prompts_per_step * cfg.rl_group_size,
+                        final_reward=0.5, seconds=1.0, algorithm={"loss_type": "dapo"},
+                        log_history=[{"step": 1, "reward": 0.5}], max_prompt_tokens=7)
+
+def phase_result(run_dir, **over):
+    """构造 RLPhaseResult；任务 8、9 的测试段落也用。"""
+    fields = dict(adapter_dir="/r/adapter", steps=20, rollouts=1280, final_reward=0.5,
+                  seconds=1.0, algorithm={"loss_type": "dapo"}, log_history=[], run_dir=run_dir)
+    fields.update(over)
+    return RLPhaseResult(**fields)
+
+run_dir = os.path.join(tmp, "phase")
+res = run_rl_phase(eng, [c["sample"] for c in train_cases], fresh(rl_model_path="/m/Qwen3-1.7B"),
+                   dataset="gsm8k", seed=7, run_dir=run_dir, train_fn=fake_train)
+assert seen == {"model_path": "/m/Qwen3-1.7B", "n_rows": 9, "seed": 7, "run_dir": run_dir}
+assert res.rollouts == 20 * 8 * 8 and res.steps == 20 and os.path.isdir(res.adapter_dir)
+assert res.run_dir == run_dir
+for name in ("rollouts.jsonl", "prompts.jsonl", "rl_phase.json", "trl_log_history.json"):
+    assert os.path.isfile(os.path.join(run_dir, name)), name
+saved = json.load(open(os.path.join(run_dir, "rl_phase.json"), encoding="utf-8"))
+assert saved["rollouts"] == res.rollouts and saved["algorithm"] == {"loss_type": "dapo"}
+print("rl phase: OK")
