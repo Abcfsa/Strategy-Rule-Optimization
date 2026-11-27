@@ -177,3 +177,69 @@ assert "RL_GRPO_OVERRIDES" in rejected        # 不是 JSON 对象的透传，�
 ns = SimpleNamespace(**{k: i for i, k in enumerate(ALGORITHM_KEYS)}, other="x")
 assert algorithm_record(ns) == {k: i for i, k in enumerate(ALGORITHM_KEYS)}
 print("rl trainer kwargs: OK")
+
+# ---------------------------------------------------------------------------
+# 任务 6：评测端点的起停
+# ---------------------------------------------------------------------------
+
+import dataclasses, sys
+from sro.rl.serving import (EndpointStartupError, ServeSpec, VllmEndpoint, build_serve_command,
+                            wait_until_ready)
+
+spec = ServeSpec(model_path="/m/Qwen3-1.7B", port=8123, adapter_dir="/r/adapter", lora_rank=16)
+assert build_serve_command(spec, program=["vllm"]) == [
+    "vllm", "serve", "/m/Qwen3-1.7B", "--port", "8123",
+    "--served-model-name", "qwen3-rl-base",
+    "--enable-lora", "--lora-modules", "qwen3-rl-lora=/r/adapter", "--max-lora-rank", "16"]
+plain = build_serve_command(dataclasses.replace(spec, adapter_dir=None), program=["vllm"])
+assert "--enable-lora" not in plain and not any("qwen3-rl-lora=" in a for a in plain)
+assert build_serve_command(spec)[:4] == [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve"]
+
+clock, sleeps = [0.0], []
+def fake_sleep(s):
+    clock[0] += s
+    sleeps.append(s)
+polls = []
+wait_until_ready(lambda: polls.append(1) or len(polls) >= 3, lambda: True,
+                 timeout=60, poll_interval=2, sleep=fake_sleep, clock=lambda: clock[0])
+assert clock[0] == 4 and len(polls) == 3
+clock[0] = 0.0
+try:
+    wait_until_ready(lambda: False, lambda: True, timeout=10, poll_interval=2,
+                     sleep=fake_sleep, clock=lambda: clock[0])
+    timed_out = ""
+except EndpointStartupError as e:
+    timed_out = str(e)
+assert "10" in timed_out and clock[0] >= 10
+try:
+    wait_until_ready(lambda: False, lambda: False, timeout=60, poll_interval=2,
+                     sleep=fake_sleep, clock=lambda: clock[0])
+    died = False
+except EndpointStartupError:
+    died = True
+assert died                                   # 进程提前退出：立刻报错，不等超时
+
+class FakeProc:
+    def __init__(self):
+        self.terminated = False
+    def poll(self):
+        return None                        # 进程还活着
+    def terminate(self):
+        self.terminated = True
+    def wait(self, timeout=None):
+        return 0
+    def kill(self):
+        pass
+
+proc = FakeProc()
+ep = VllmEndpoint(spec, log_path=os.path.join(tmp, "serve.log"), startup_timeout=60,
+                  popen=lambda cmd, stdout, stderr: proc, http_get=lambda url: 200)
+try:
+    with ep:
+        assert ep.base_url == "http://127.0.0.1:8123"
+        raise RuntimeError("boom")
+except RuntimeError:
+    pass
+assert proc.terminated                      # with 块里抛异常也要停掉子进程
+assert ep.make_client().backend == "vllm"
+print("rl serving: OK")
