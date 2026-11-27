@@ -77,8 +77,9 @@ def server_prompt_ids(base_url: str, model: str, messages: list[dict]) -> list[i
     """评测侧（vllm serve）渲染出的 prompt token id 列表。
 
     POST {base_url}/tokenize，请求体带上与训练侧一致的
-    add_generation_prompt 与 chat_template_kwargs（关思考），
-    响应的 tokens[0] 即渲染结果。
+    add_generation_prompt 与 chat_template_kwargs（关思考）。
+    响应的 tokens 即渲染结果——vLLM 0.34 的 TokenizeResponse.tokens
+    是扁平的 list[int]（单条 messages 对应一条 id 序列，非嵌套）。
     """
     import httpx
 
@@ -90,7 +91,7 @@ def server_prompt_ids(base_url: str, model: str, messages: list[dict]) -> list[i
     }
     resp = httpx.post(f"{base_url}/tokenize", json=body, timeout=60.0)
     resp.raise_for_status()
-    return [int(t) for t in resp.json()["tokens"][0]]
+    return [int(t) for t in resp.json()["tokens"]]
 
 
 def compare(local: list[list[int]], server: list[list[int]]) -> list[int]:
@@ -162,7 +163,8 @@ def run_prompt_mode(model_path: str, dataset: str, gepa_split: bool,
                     n: int, port: int) -> int:
     """模式 1：比对本地（TRL 渲染）与服务端（vllm serve 渲染）的 token。
 
-    返回进程退出码：一致 0，不一致 1。
+    返回进程退出码：一致 0，不一致 1，无可检查 2。行数不足 n 时打一行
+    英文提示后照常继续（结果行里的 n 用实际数量）。
     """
     _ensure_repo_on_path()
     from sro.config import get_config
@@ -178,6 +180,12 @@ def run_prompt_mode(model_path: str, dataset: str, gepa_split: bool,
     train, _, _ = load(dataset, n_train=cfg.n_train, n_val=cfg.n_val,
                        n_test=cfg.n_test, seed=cfg.seed, gepa_split=gepa_split)
     samples = train[:n]
+    # 空跑护栏：没有可检查的提示时绝不打印 OK（起 vLLM 之前就拦下）
+    if not samples:
+        print("PARITY ERROR: nothing to check")
+        return 2
+    if len(samples) < n:
+        print(f"note: only {len(samples)} prompts available (asked for {n})")
     messages_list = [engine.task_lm.render_messages(s.problem, None, s.dataset)
                      for s in samples]
     print(f"rendered {len(messages_list)} prompts; tokenizing locally ...")
@@ -205,12 +213,19 @@ def run_prompt_mode(model_path: str, dataset: str, gepa_split: bool,
 def run_reward_mode(rollouts: str, dataset: str, n: int) -> int:
     """模式 2：rollout 日志里的 reward 与 TaskLM.run 的判分比对。
 
-    返回进程退出码：一致 0，不一致 1。
+    返回进程退出码：一致 0，不一致 1，无可检查 2。行数不足 n 时打一行
+    英文提示后照常继续（结果行里的 n 用实际数量）。
     """
     _ensure_repo_on_path()
     from sro.engine import SROEngine
 
     rows = _read_rollout_rows(rollouts, n)
+    # 空跑护栏：文件为空 / 没有可检查的行时绝不打印 OK
+    if not rows:
+        print("REWARD PARITY ERROR: nothing to check")
+        return 2
+    if len(rows) < n:
+        print(f"note: only {len(rows)} rows available (asked for {n})")
     engine = SROEngine()
     engine.set_dataset(dataset)
     bad = []
@@ -253,9 +268,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--n", type=int, default=None,
                         help="number of prompts / rollout rows to check "
                              "(default: 150 in prompt mode, 200 in reward mode)")
-    parser.add_argument("--port", type=int, default=8000,
-                        help="port for the vllm serve endpoint (prompt-"
-                             "parity mode only)")
+    parser.add_argument("--port", type=int, default=None,
+                        help="port for the vllm serve endpoint, prompt-parity "
+                             "mode only (default: 8000)")
     args = parser.parse_args(argv)
 
     if args.model_path is None and args.rollouts is None:
@@ -265,12 +280,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--model-path and --rollouts are mutually exclusive")
     if not args.dataset:
         parser.error("--dataset is required (e.g. --dataset gsm8k)")
+    if args.n is not None and args.n < 1:
+        parser.error("--n must be >= 1")
+    # 判分模式用不到的选项直接报错，不静默忽略
+    if args.rollouts is not None:
+        if args.gepa_split:
+            parser.error("--gepa-split has no effect in reward mode "
+                         "(--rollouts); remove it")
+        if args.port is not None:
+            parser.error("--port has no effect in reward mode (--rollouts); "
+                         "remove it")
 
     if args.model_path is not None:
         return run_prompt_mode(args.model_path, args.dataset,
                                gepa_split=args.gepa_split,
                                n=args.n if args.n is not None else 150,
-                               port=args.port)
+                               port=args.port if args.port is not None else 8000)
     return run_reward_mode(args.rollouts, args.dataset,
                            n=args.n if args.n is not None else 200)
 

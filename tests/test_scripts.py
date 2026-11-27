@@ -47,4 +47,6 @@ print("collect_results: OK")
 cp = load("check_prompt_parity")
 assert cp.compare([[1, 2], [3, 4], [5]], [[1, 2], [3, 5], [5]]) == [1]
 assert cp.compare([], []) == []
+assert cp.compare([[1]], []) == [0]
+assert cp.compare([[1, 2]], [[1]]) == [0]
 print("check_prompt_parity: OK")
