@@ -352,6 +352,7 @@ assert clients_seen[0] is not orig_client and type(clients_seen[0]) is Recording
 assert eng.task_lm.client is orig_client and eng.task_lm.model == orig_model   # 跑完恢复
 
 block = rl_summary_block(res, cfg)
+assert list(block) == ["mode", "model_path", "served_names", "algorithm", "budget", "samples", "adapter_dir", "final_reward", "gpu_seconds", "accuracy"]
 assert block["mode"] == "rl_only" and block["model_path"] == "/m/Qwen3-1.7B"
 assert block["accuracy"] == {"initial": 2 / 3, "standard": 2 / 3, "strategy_only": 2 / 3, "empty_strategy": 2 / 3}
 assert block["budget"] == {"steps": 20, "prompts_per_step": 8, "group_size": 8, "rollouts": 1280}
@@ -365,6 +366,21 @@ res = run_rl_only(eng, train, eval_set, dataset="gsm8k", eval_name="test", cfg=c
 assert res.initial_baseline is None and res.samples["initial_baseline"] == 0
 assert not any(e[0] == "eval" and e[1] == "qwen3-rl-base" for e in events)
 assert rl_summary_block(res, cfg)["accuracy"]["initial"] is None
+
+# 评测中途抛异常：端点被停掉，client 和 model 恢复原值，异常原样上抛
+events.clear()
+def raising_phase2(engine, eval_set, dataset, eval_name):
+    raise RuntimeError("eval boom")
+try:
+    run_rl_only(eng, train, eval_set, dataset="gsm8k", eval_name="test", cfg=cfg, seed=7,
+                run_dir=os.path.join(tmp, "run3"), skip_initial_baseline=False,
+                run_phase2=raising_phase2, phase_fn=fake_phase, endpoint_factory=FakeEndpoint)
+    raised = ""
+except RuntimeError as e:
+    raised = str(e)
+assert raised == "eval boom" and events[-1] == ("stop",)
+assert any(e[:2] == ("eval", "qwen3-rl-base") for e in events)
+assert eng.task_lm.client is orig_client and eng.task_lm.model == orig_model
 
 # 起始提示规则
 def engine_with(prompt, mode):
@@ -385,3 +401,80 @@ except RuntimeError:
     raised = True
 assert raised and eng.task_lm.strategy.text == "keep"
 print("rl pipeline: OK")
+
+# ---------------------------------------------------------------------------
+# 任务 9：接进 main.py
+# ---------------------------------------------------------------------------
+
+import main as m
+import sro.datasets as D
+import sro.engine as E
+import sro.llm as L
+from sro.config import get_config
+
+E.Embedder = FakeEmbedder                          # run_dataset 里建的引擎不要加载 embedding 模型
+L._get_task_client = lambda: RecordingClient()     # 任务模型回复 "Answer: 42"；反思模型走占位实现
+tiny = [TrainSample(f"q{i}", "42", "numeric", "gsm8k") for i in range(4)]
+saved_load = D.load
+D.load = lambda dataset, **kw: (list(tiny), list(tiny), list(tiny))
+run = lambda out: m.run_dataset("gsm8k", 4, 4, 4, 1, 42, False, out, "classic", False, False)
+summary = lambda out: json.load(open(os.path.join(out, "summary.json"), encoding="utf-8"))
+
+# off：原路径，summary 没有新键
+out_off = os.path.join(tmp, "off")
+run(out_off)
+s = summary(out_off)
+assert "rl" not in s and "empty_strategy" not in s and len(s["iterations"]) == 1
+
+# rl_only：真的走 run_rl_only 和 run_phase2，只把训练器和端点换成假的
+import sro.rl.pipeline as P
+def fake_phase_mod(engine, train, cfg, *, dataset, seed, run_dir):
+    os.makedirs(os.path.join(run_dir, "adapter"))
+    return phase_result(run_dir, adapter_dir=os.path.join(run_dir, "adapter"), steps=cfg.rl_steps,
+                        rollouts=cfg.rl_steps * cfg.rl_prompts_per_step * cfg.rl_group_size,
+                        algorithm={})
+class FakeEndpoint2(FakeEndpoint):
+    pass                # make_client 返回的 RecordingClient 回复 "Answer: 42"，全部判对
+def load_must_not_run(dataset, **kw):
+    raise AssertionError("dataset was loaded before RL config validation")
+
+saved = (P.run_rl_phase, P.VllmEndpoint)
+single = get_config()                              # run_dataset 读的是这个单例
+saved_single = (single.rl_mode, single.rl_model_path)
+P.run_rl_phase, P.VllmEndpoint = fake_phase_mod, FakeEndpoint2
+single.rl_mode, single.rl_model_path = "rl_only", "/m/Qwen3-1.7B"
+try:
+    out_rl = os.path.join(tmp, "rl")
+    run(out_rl)
+    s = summary(out_rl)
+    out_bad = os.path.join(tmp, "bad")
+    single.rl_model_path = ""                      # rl_only 但没给模型路径
+    D.load = load_must_not_run
+    try:
+        run(out_bad); rejected = ""
+    except ValueError as e:
+        rejected = str(e)
+finally:
+    P.run_rl_phase, P.VllmEndpoint = saved
+    single.rl_mode, single.rl_model_path = saved_single
+    D.load = lambda dataset, **kw: (list(tiny), list(tiny), list(tiny))
+
+assert "RL_MODEL_PATH" in rejected and not os.path.exists(out_bad)
+assert s["rl"]["mode"] == "rl_only" and s["iterations"] == [] and s["final_strategy_version"] == 0
+assert s["initial_prompt"]["accuracy"] == 1.0 and s["val_accuracy"] == 1.0
+assert s["no_pattern_rerun"]["total"] == 4 and s["empty_strategy"]["total"] == 4
+assert s["rl"]["samples"] == {"sro": 0, "initial_baseline": 4, "standard": 4,
+                              "strategy_only": 4, "empty_strategy": 4}
+assert os.path.isdir(os.path.join(out_rl, "rl", "adapter"))
+assert os.path.isfile(os.path.join(out_rl, "empty_strategy.json"))
+
+# CLI
+args = m.build_parser(fresh()).parse_args(
+    ["--dataset", "gsm8k", "--rl-mode", "rl_only", "--rl-steps", "3", "--rl-no-vllm"])
+assert args.rl_mode == "rl_only" and args.rl_steps == 3 and args.rl_use_vllm is False
+assert args.rl_group_size is None and args.rl_model_path is None
+c = fresh()
+m._apply_rl_overrides(c, args)
+assert (c.rl_mode, c.rl_steps, c.rl_use_vllm) == ("rl_only", 3, False) and c.rl_group_size == 8
+D.load = saved_load
+print("main rl mode: OK")

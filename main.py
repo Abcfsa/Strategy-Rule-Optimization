@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -54,12 +55,17 @@ def _save_outputs(
     history: list[dict], val_results: list[dict], engine: SROEngine,
     initial_baseline: list[dict] | None = None,
     no_pattern_rerun: list[dict] | None = None,
+    empty_strategy: list[dict] | None = None,
+    rl_block: dict | None = None,
 ) -> None:
     """Save run artifacts to out_dir (mirrors gepa_aime_v3 multi-file output).
 
     run_params: the actual values used this run (CLI overrides applied),
     so config.json/summary.json reflect what executed, not the .env defaults.
     no_pattern_rerun: Phase 2b 对照组逐题结果（TEST_NO_PATTERN_RERUN 开启时）。
+    empty_strategy / rl_block: rl_only 模式的空策略对照逐题结果与 rl 汇总块。
+    rl_block 非 None 时才写 summary 的 rl / empty_strategy 键与明细文件；
+    为 None（RL_MODE=off）时输出与旧版完全一致。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -143,6 +149,20 @@ def _save_outputs(
     else:
         summary["no_pattern_rerun"] = None
         summary["pattern_injection_gain"] = None
+    # rl_only 模式（rl_block 非 None）：rl 汇总块 + 空策略对照汇总（格式同
+    # no_pattern_rerun）；off 模式不进这里，summary 不新增任何键
+    if rl_block is not None:
+        summary["rl"] = rl_block
+        if empty_strategy:
+            es_correct = sum(1 for r in empty_strategy if r["correct"])
+            summary["empty_strategy"] = {
+                "correct": es_correct,
+                "total": len(empty_strategy),
+                "accuracy": (es_correct / len(empty_strategy)
+                             if empty_strategy else 0.0),
+            }
+        else:
+            summary["empty_strategy"] = None
     (out_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -169,6 +189,12 @@ def _save_outputs(
             json.dumps(no_pattern_rerun, ensure_ascii=False, indent=2),
             encoding="utf-8")
 
+    # empty_strategy.json — rl_only 空策略对照逐题成绩（rl_block 非 None 时）
+    if empty_strategy is not None:
+        (out_dir / "empty_strategy.json").write_text(
+            json.dumps(empty_strategy, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+
     # history.json — per-iteration training records (incl. strategy snapshots)
     (out_dir / "history.json").write_text(
         json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -182,6 +208,119 @@ def _save_outputs(
     print("  - history.json       (per-iteration training records)")
     if no_pattern_rerun is not None:
         print("  - val_no_pattern.json (no-pattern rerun per-question results)")
+    if empty_strategy is not None:
+        print("  - empty_strategy.json (rl_only empty-strategy control per-question results)")
+
+
+def run_phase2(engine: SROEngine, eval_set, dataset: str,
+               eval_name: str) -> tuple[list[dict], int]:
+    """Phase 2：在 eval_set 上逐题推理并判分，返回 (逐题结果, 正确数)。
+
+    原 run_dataset 的内联循环原样搬出（打印与结果字段不变），仅判分一处
+    改走 TaskLM.judge_output：内部同样按样本标签选判分器、verifiable/
+    redaction 对完整 raw 判分，与原先 judger(raw/answer, gold) 的分派
+    等价（set_dataset 总会注册判分器）。rl_only 模式复用本函数做
+    Phase 2 标准流程评测。
+    """
+    print(f"\n########## Phase 2: Inference eval on {eval_name} ({len(eval_set)} samples) ##########")
+    val_results: list[dict] = []
+    correct = 0
+    for i, sample in enumerate(eval_set, 1):
+        answer, meta = engine.inference(sample.problem, verbose=False,
+                                        sample=sample)
+        # grade with the per-sample judger (mixed datasets dispatch by tag;
+        # verifiable/redaction judge the FULL raw response, consistent with
+        # training — grading a short extracted answer would break constraints)
+        _, ok = engine.task_lm.judge_output(meta.get("raw", ""), sample.answer,
+                                            sample.answer_type, sample.dataset)
+        correct += ok
+        tag = "OK" if ok else "X"
+        ds_tag = f" [{sample.dataset}]" if "+" in dataset else ""
+        print(f"  [{i}/{len(eval_set)}]{ds_tag} {tag} | branch={meta['branch']}"
+              f" | pred={answer[:40]!r} | gold={sample.answer[:40]!r}")
+        val_results.append({
+            "index": i,
+            "problem": sample.problem,
+            "prediction": answer,
+            "gold": sample.answer,
+            "correct": bool(ok),
+            "dataset": sample.dataset,
+            "branch": meta["branch"],
+            "dynamic_added": meta.get("dynamic_added", False),
+            "matched_examples": meta.get("matched_examples", []),
+            "raw": meta.get("raw", ""),
+        })
+    print(f"\n{eval_name} accuracy: {correct}/{len(eval_set)} = {correct / len(eval_set):.2%}")
+    return val_results, correct
+
+
+def _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
+                dynamic_learning, test_use_patterns, test_no_pattern_rerun,
+                evo_mode, train_retrieve_ctx, gepa_split, engine) -> dict:
+    """构造 run_params（实际生效参数，写入 config.json / summary.json）。
+
+    原 run_dataset 里的字典原样搬出：参数即字典读到的值；引擎侧字段
+    （pattern_gen_mode、各温度/上限等）仍从 engine 读，与原先一致。
+    """
+    return {
+        "n_train": n_train, "n_val": n_val, "n_test": n_test,
+        "eval_on": eval_name, "n_iters": n_iters,
+        "seed": seed, "dynamic_learning": dynamic_learning,
+        "test_use_patterns": test_use_patterns,
+        "test_no_pattern_rerun": test_no_pattern_rerun,
+        "extract_patterns_on_reject": engine.extract_patterns_on_reject,
+        "evo_mode": evo_mode, "train_retrieve_ctx": train_retrieve_ctx,
+        "gepa_split": gepa_split,
+        "pattern_gen_mode": engine.pattern_gen_mode,
+        "test_match_method": engine.test_match_method,
+        "reflect_wrong_only": engine.reflect_wrong_only,
+        "regularized_verify": engine.regularized_verify,
+        "npo_window": engine.npo_window,
+        "cross_aware_gen": engine.cross_aware_gen,
+        "initial_prompt": engine.initial_prompt if engine.initial_prompt is not None else "",
+        "initial_prompt_explicit": engine.initial_prompt is not None,
+        # 实际生效值（CLI 覆盖后的），非 .env 快照
+        "task_temperature": engine.task_lm.temperature,
+        "reflection_temperature": engine.reflection_lm.temperature,
+        "task_max_tokens": engine.task_lm.max_tokens,
+        "reflection_max_tokens": engine.reflection_lm.max_tokens,
+        "task_thinking_budget": engine.task_lm.thinking_budget,
+        "reflection_thinking_budget": engine.reflection_lm.thinking_budget,
+    }
+
+
+def _default_output_dir(dataset: str) -> str:
+    """默认输出目录：sro_output_<dataset（'+'→'_'）>_<时间戳>。"""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"sro_output_{dataset.replace('+', '_')}_{ts}"
+
+
+def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir,
+                    skip_initial_baseline, seed) -> None:
+    """rl_only 模式的整个流程：RL 阶段 → 单端点四轮评测 → 落盘。
+
+    run_params 按实际跑的记录：n_train/n_test 用实际样本数，n_val/n_iters
+    记 0（RL 不用 val、没有 SRO 迭代轮），test_no_pattern_rerun 恒 True
+    （三轮对照总是跑）；gepa_split 用 .env 值（引擎不保存该开关）。
+    """
+    # sro.rl.pipeline 只在这里导入：RL_MODE=off 的进程不引入 trl/peft/vllm
+    from sro.rl.pipeline import run_rl_only, rl_summary_block
+
+    if output_dir is None:
+        output_dir = _default_output_dir(dataset)
+    rl = run_rl_only(engine, train, eval_set, dataset=dataset, eval_name=eval_name,
+                     cfg=cfg, seed=seed, run_dir=os.path.join(output_dir, "rl"),
+                     skip_initial_baseline=skip_initial_baseline,
+                     run_phase2=run_phase2)
+    run_params = _run_params(len(train), 0, len(eval_set), eval_name, 0, seed,
+                             engine.dynamic_learning, engine.test_use_patterns,
+                             True, engine.evo_mode, engine.train_retrieve_ctx,
+                             cfg.gepa_split, engine)
+    _save_outputs(Path(output_dir), dataset, cfg, run_params, [], rl.standard,
+                  engine, initial_baseline=rl.initial_baseline,
+                  no_pattern_rerun=rl.strategy_only,
+                  empty_strategy=rl.empty_strategy,
+                  rl_block=rl_summary_block(rl, cfg))
 
 
 def run_dataset(
@@ -210,10 +349,15 @@ def run_dataset(
     Phase 2 最终推理评估跑 test（优化结束后只评一次）。test 为空时 Phase 0/2
     回退用 val 并告警。Phase 2b (optional) 同 strategy 关 pattern 重测 test，
     隔离 pattern 注入的净贡献。
+
+    rl_only 模式（cfg.rl_mode != "off"）在 set_dataset 后转 _run_rl_dataset
+    （RL 阶段 + 四轮评测），不走下面的两阶段循环。
     """
     from sro.datasets import load
 
     cfg = get_config()
+    if cfg.rl_mode != "off":
+        cfg.validate_rl()   # RL 配置不合法在这里就停，不等到数据集和模型加载完
     if not cfg.has_api_key:
         print("[WARN] OPENAI_API_KEY not set; using placeholder LM (data-flow demo only).")
 
@@ -264,6 +408,12 @@ def run_dataset(
     )
     engine.set_dataset(dataset, gepa_split=gepa_split)   # inject the matching grader
 
+    # rl_only：RL 阶段 + 单端点四轮评测，不走下面的 SRO 两阶段循环
+    if cfg.rl_mode != "off":
+        _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name,
+                        output_dir, skip_initial_baseline, seed)
+        return
+
     # Phase 0：初始 prompt 基线（策略=初始版本、KB=空时硬答 val）。
     # 跳过时 summary 的 initial_prompt 字段记 null。
     initial_baseline: list[dict] | None = None
@@ -276,40 +426,7 @@ def run_dataset(
     history = engine.train_and_reflect(train, n_iters=n_iters, verbose=True,
                                        val_set=val)
 
-    print(f"\n########## Phase 2: Inference eval on {eval_name} ({len(eval_set)} samples) ##########")
-    val_results: list[dict] = []
-    correct = 0
-    for i, sample in enumerate(eval_set, 1):
-        answer, meta = engine.inference(sample.problem, verbose=False,
-                                        sample=sample)
-        # grade with the per-sample judger (mixed datasets dispatch by tag;
-        # verifiable/redaction judge the FULL raw response, consistent with
-        # training — grading a short extracted answer would break constraints)
-        judger = engine.task_lm.dataset_judgers.get(sample.dataset) \
-            or engine.task_lm.judger
-        if sample.answer_type in ("verifiable", "redaction"):
-            pred_for_judge = meta.get("raw", "")
-        else:
-            pred_for_judge = answer
-        ok = judger(pred_for_judge, sample.answer) if judger else False
-        correct += ok
-        tag = "OK" if ok else "X"
-        ds_tag = f" [{sample.dataset}]" if "+" in dataset else ""
-        print(f"  [{i}/{len(eval_set)}]{ds_tag} {tag} | branch={meta['branch']}"
-              f" | pred={answer[:40]!r} | gold={sample.answer[:40]!r}")
-        val_results.append({
-            "index": i,
-            "problem": sample.problem,
-            "prediction": answer,
-            "gold": sample.answer,
-            "correct": bool(ok),
-            "dataset": sample.dataset,
-            "branch": meta["branch"],
-            "dynamic_added": meta.get("dynamic_added", False),
-            "matched_examples": meta.get("matched_examples", []),
-            "raw": meta.get("raw", ""),
-        })
-    print(f"\n{eval_name} accuracy: {correct}/{len(eval_set)} = {correct / len(eval_set):.2%}")
+    val_results, _ = run_phase2(engine, eval_set, dataset, eval_name)
 
     # Phase 2b：no-pattern 复测（同一 strategy，关 pattern 注入和动态学习）。
     # 仅 test_use_patterns=True 时有意义（否则 Phase 2 已是纯策略硬答，复测结果相同）。
@@ -325,40 +442,17 @@ def run_dataset(
         no_pattern_rerun = engine.run_eval_no_patterns(eval_set)
 
     # ---- save outputs ----
-    run_params = {
-        "n_train": n_train, "n_val": n_val, "n_test": n_test,
-        "eval_on": eval_name, "n_iters": n_iters,
-        "seed": seed, "dynamic_learning": dynamic_learning,
-        "test_use_patterns": test_use_patterns,
-        "test_no_pattern_rerun": rerun_on,
-        "extract_patterns_on_reject": engine.extract_patterns_on_reject,
-        "evo_mode": evo_mode, "train_retrieve_ctx": train_retrieve_ctx,
-        "gepa_split": gepa_split,
-        "pattern_gen_mode": engine.pattern_gen_mode,
-        "test_match_method": engine.test_match_method,
-        "reflect_wrong_only": engine.reflect_wrong_only,
-        "regularized_verify": engine.regularized_verify,
-        "npo_window": engine.npo_window,
-        "cross_aware_gen": engine.cross_aware_gen,
-        "initial_prompt": engine.initial_prompt if engine.initial_prompt is not None else "",
-        "initial_prompt_explicit": engine.initial_prompt is not None,
-        # 实际生效值（CLI 覆盖后的），非 .env 快照
-        "task_temperature": engine.task_lm.temperature,
-        "reflection_temperature": engine.reflection_lm.temperature,
-        "task_max_tokens": engine.task_lm.max_tokens,
-        "reflection_max_tokens": engine.reflection_lm.max_tokens,
-        "task_thinking_budget": engine.task_lm.thinking_budget,
-        "reflection_thinking_budget": engine.reflection_lm.thinking_budget,
-    }
+    run_params = _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
+                             dynamic_learning, test_use_patterns, rerun_on,
+                             evo_mode, train_retrieve_ctx, gepa_split, engine)
     if output_dir is None:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_dir = f"sro_output_{dataset.replace('+', '_')}_{ts}"
+        output_dir = _default_output_dir(dataset)
     _save_outputs(Path(output_dir), dataset, cfg, run_params, history,
                   val_results, engine, initial_baseline, no_pattern_rerun)
 
 
-def main() -> None:
-    cfg = get_config()
+def build_parser(cfg) -> argparse.ArgumentParser:
+    """命令行解析器：既有参数 + RL 模式参数（帮助文本插值 .env 当前值）。"""
     parser = argparse.ArgumentParser(
         description="SRO: two-phase reflective self-evolution framework",
     )
@@ -504,7 +598,74 @@ def main() -> None:
                              "(saves |val| extra LLM calls; summary fields become null)")
     parser.add_argument("--output-dir", type=str, default=None,
                         help="output directory (default: sro_output_<dataset>_<timestamp>)")
+    # ---- RL mode（--rl-mode rl_only；未给的参数沿用 .env 值）----
+    parser.add_argument("--rl-mode", choices=["off", "rl_only"],
+                        default=cfg.rl_mode,
+                        help=f"RL mode: off=default two-phase SRO loop / "
+                             f"rl_only=LoRA GRPO training on a local Qwen3 model, "
+                             f"then four evaluations (initial base weights, standard "
+                             f"pipeline, strategy-only, empty-strategy control); "
+                             f"rl_only needs a local model path (--rl-model-path) "
+                             f"and the RL dependencies (trl/peft/vllm) installed "
+                             f"(default from .env: {cfg.rl_mode})")
+    parser.add_argument("--rl-model-path", type=str, default=None,
+                        help="local weight directory (or HF id) of the model to "
+                             "RL-train; its name must contain 'qwen' (the thinking "
+                             "switch is decided by the model name) "
+                             "(default from .env: RL_MODEL_PATH)")
+    parser.add_argument("--rl-steps", type=int, default=None,
+                        help="RL optimizer steps (default from .env: RL_STEPS)")
+    parser.add_argument("--rl-prompts-per-step", type=int, default=None,
+                        help="prompts (problems) sampled per RL step "
+                             "(default from .env: RL_PROMPTS_PER_STEP)")
+    parser.add_argument("--rl-group-size", type=int, default=None,
+                        help="GRPO group size: completions sampled per prompt "
+                             "(default from .env: RL_GROUP_SIZE)")
+    parser.add_argument("--rl-learning-rate", type=float, default=None,
+                        help="RL learning rate (default from .env: RL_LEARNING_RATE)")
+    parser.add_argument("--rl-lora-rank", type=int, default=None,
+                        help="LoRA adapter rank used for RL training and serving "
+                             "(default from .env: RL_LORA_RANK)")
+    parser.add_argument("--rl-max-completion-tokens", type=int, default=None,
+                        help="max tokens per RL rollout completion "
+                             "(default from .env: RL_MAX_COMPLETION_TOKENS)")
+    parser.add_argument("--rl-temperature", type=float, default=None,
+                        help="RL sampling temperature (default from .env: RL_TEMPERATURE)")
+    parser.add_argument("--rl-beta", type=float, default=None,
+                        help="KL coefficient; 0 disables the reference model "
+                             "(default from .env: RL_BETA)")
+    parser.add_argument("--rl-loss-type", type=str, default=None,
+                        help="GRPO loss type (e.g. dapo) "
+                             "(default from .env: RL_LOSS_TYPE)")
+    parser.add_argument("--rl-port", type=int, default=None,
+                        help="port for the evaluation vllm serve endpoint "
+                             "(default from .env: RL_PORT)")
+    parser.add_argument("--rl-no-vllm", dest="rl_use_vllm",
+                        action="store_false", default=None,
+                        help="train with transformers generation instead of vLLM "
+                             "sampling (default from .env: RL_USE_VLLM)")
+    return parser
+
+
+def _apply_rl_overrides(cfg, args) -> None:
+    """把 CLI 上显式给出的 RL 参数拷到配置单例（run_dataset 读它）。
+
+    None=该参数未给，沿用 .env 值；除这些 rl_* 字段外不动其它配置。
+    """
+    for name in ("rl_mode", "rl_model_path", "rl_steps", "rl_prompts_per_step",
+                 "rl_group_size", "rl_learning_rate", "rl_lora_rank",
+                 "rl_max_completion_tokens", "rl_temperature", "rl_beta",
+                 "rl_loss_type", "rl_use_vllm", "rl_port"):
+        value = getattr(args, name, None)
+        if value is not None:
+            setattr(cfg, name, value)
+
+
+def main() -> None:
+    cfg = get_config()
+    parser = build_parser(cfg)
     args = parser.parse_args()
+    _apply_rl_overrides(cfg, args)
 
     if args.demo:
         demo()
