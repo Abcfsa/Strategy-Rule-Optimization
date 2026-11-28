@@ -324,20 +324,22 @@ class Config:
         if self.rl_mode not in ("off", "rl_only"):
             raise ValueError(
                 f"RL_MODE: must be 'off' or 'rl_only' (got '{self.rl_mode}')")
-        # 模型路径：思考开关按模型名判断（见 _OpenAIClient.build_api_kwargs），
-        # M1 只支持名字含 qwen 的模型
+        # 模型路径：RL 模式靠 Qwen3 聊天模板的 enable_thinking 选项关思考
+        # （见 _OpenAIClient.build_api_kwargs），所以只支持 Qwen 系模型。判据是
+        # 整条路径或 HF id 里含 qwen / qwq。不能只看最后一段——HuggingFace 缓存
+        # 目录的最后一段是提交哈希（…/models--Qwen--Qwen3-1.7B/snapshots/<hash>/），
+        # 真机上按最后一段判会把合法的缓存路径拒掉。
         if not self.rl_model_path:
             raise ValueError(
                 "RL_MODEL_PATH: must be a local weight directory or HF id; "
-                "the thinking switch is decided by the model name, and M1 "
-                "only supports models whose name contains 'qwen'")
-        # 尾部斜杠/反斜杠先剥掉：basename 对 "/m/Qwen3-1.7B/" 会返回空串
-        name = os.path.basename(self.rl_model_path.rstrip("/\\")).lower()
-        if "qwen" not in name and "qwq" not in name:
+                "the RL mode switches thinking off through the Qwen3 chat "
+                "template and only supports Qwen models")
+        path = self.rl_model_path.lower()
+        if "qwen" not in path and "qwq" not in path:
             raise ValueError(
-                "RL_MODEL_PATH: the thinking switch is decided by the model "
-                "name, and M1 only supports models whose name contains "
-                f"'qwen' (got '{self.rl_model_path}')")
+                "RL_MODEL_PATH: the RL mode switches thinking off through the "
+                "Qwen3 chat template and only supports Qwen models, so the "
+                f"path or HF id must contain 'qwen' (got '{self.rl_model_path}')")
         # 采样规模
         if self.rl_steps < 1:
             raise ValueError("RL_STEPS: must be >= 1")

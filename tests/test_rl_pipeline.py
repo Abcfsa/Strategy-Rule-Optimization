@@ -39,7 +39,13 @@ assert (cfg.rl_vllm_gpu_mem_util, cfg.rl_port, cfg.rl_grpo_overrides) == (0.25, 
 cfg.rl_model_path = "/m/Qwen3-1.7B"
 cfg.validate_rl()                      # 默认值加上模型路径就合法
 cfg.rl_model_path = "/m/Qwen3-1.7B/"
-cfg.validate_rl()                      # 尾部斜杠/反斜杠先剥掉再取 basename
+cfg.validate_rl()                      # 带尾部斜杠的目录
+# HuggingFace 缓存目录的最后一段是提交哈希，只看最后一段会误判（真机上踩到过）
+cfg.rl_model_path = ("/home/user/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/"
+                     "snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/")
+cfg.validate_rl()
+cfg.rl_model_path = "Qwen/Qwen3-1.7B"  # HF id 也可以
+cfg.validate_rl()
 
 os.environ["RL_GRPO_OVERRIDES"] = '{"epsilon_high": 0.28, "scale_rewards": "batch"}'
 assert Config.load().rl_grpo_overrides == {"epsilon_high": 0.28, "scale_rewards": "batch"}
@@ -63,7 +69,7 @@ def rl_error(**over):
     raise AssertionError(f"validate_rl() accepted {over}")
 
 assert "RL_MODEL_PATH" in rl_error(rl_model_path="")
-assert "qwen" in rl_error(rl_model_path="/models/llama-3b")   # 思考开关按模型名判断
+assert "qwen" in rl_error(rl_model_path="/models/llama-3b")   # 整条路径里都没有 qwen
 assert "RL_GROUP_SIZE" in rl_error(rl_group_size=1)
 assert "RL_STEPS" in rl_error(rl_steps=0)
 assert "RL_PROMPTS_PER_STEP" in rl_error(rl_prompts_per_step=0)
