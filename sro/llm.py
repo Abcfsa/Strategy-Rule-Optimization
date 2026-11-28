@@ -110,7 +110,11 @@ class _OpenAIClient:
     """
 
     def __init__(self, base_url: str = None, api_key: str = None,
-                 timeout: float = None, backend: str = "auto") -> None:
+                 timeout: float = None, backend: str = "auto",
+                 trust_env: bool = True) -> None:
+        # trust_env=False：HTTP 客户端不读环境变量里的代理设置。给本机
+        # 127.0.0.1 上的端点用（RL 模式的评测服务）：代理会把连不上的请求
+        # 答成 5xx，也会夹在评测请求中间。默认 True，其余端点的行为不变。
         self._client = None
         self.is_real = False
         cfg = get_config()
@@ -139,13 +143,16 @@ class _OpenAIClient:
 
         try:
             from openai import OpenAI  # type: ignore
-            from httpx import Timeout
+            from httpx import Client, Timeout
             # httpx.Timeout 需全四参数，否则 ValueError
+            timeout = Timeout(self._timeout, connect=30.0,
+                              read=self._timeout, write=30.0, pool=10.0)
+            http_client = Client(trust_env=False, timeout=timeout) if not trust_env else None
             self._client = OpenAI(
                 base_url=self._base_url,
                 api_key=self._api_key,
-                timeout=Timeout(self._timeout, connect=30.0,
-                                read=self._timeout, write=30.0, pool=10.0),
+                timeout=timeout,
+                http_client=http_client,
             )
             self.is_real = True
         except Exception:

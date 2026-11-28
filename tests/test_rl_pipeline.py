@@ -278,7 +278,87 @@ try:
     occupied = ""
 except EndpointStartupError as e:
     occupied = str(e)
-assert not launched and "8123" in occupied and "already" in occupied
+assert not launched and "8123" in occupied and "already" in occupied \
+    and "HTTP 200" in occupied, occupied            # 点名端口，也带上收到的应答
+
+# (1b) 环境变量里设了 HTTP 代理（真机上的第六个报错）。起服前的端口探测、就绪轮询和
+#      评测客户端访问的都是 127.0.0.1，不能走代理：代理对连不上的端口会自己回一个 5xx，
+#      被当成"端口上已有服务器"，训练全部跑完之后才报。下面起一个本地的假代理：对
+#      代理形式的请求（绝对 URI）一律回 503，对直连的请求按普通 HTTP 服务应答。
+import http.server, socket, threading
+
+class _FakeProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, code, payload=None):
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("http://"):
+            return self._reply(503)
+        self._reply(200, {})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.startswith("http://"):
+            return self._reply(503)
+        self._reply(200, {"id": "chatcmpl-1", "object": "chat.completion", "created": 0,
+                          "model": "m", "choices": [{"index": 0, "finish_reason": "stop",
+                                                     "message": {"role": "assistant",
+                                                                 "content": "Answer: 42"}}]})
+
+fake_proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeProxyHandler)
+threading.Thread(target=fake_proxy.serve_forever, daemon=True).start()
+_PROXY_URL = f"http://127.0.0.1:{fake_proxy.server_address[1]}"
+_PROXY_VARS = ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+
+@contextlib.contextmanager
+def env_proxy(url):
+    """把环境变量里的代理设成 url（并清掉 no_proxy），退出时恢复原值。"""
+    saved = {k: os.environ.pop(k, None) for k in _PROXY_VARS}
+    for k in _PROXY_VARS[:4]:
+        os.environ[k] = url
+    try:
+        yield
+    finally:
+        for k in _PROXY_VARS:
+            os.environ.pop(k, None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+_probe = socket.socket()
+_probe.bind(("127.0.0.1", 0))
+closed_port = _probe.getsockname()[1]       # 刚释放的端口：直连一定被拒绝
+_probe.close()
+try:
+    with env_proxy(_PROXY_URL):
+        # 端口没人监听：探测必须是 None。走了代理的话，假代理会替这个端口回 503
+        assert VllmEndpoint._default_http_get(f"http://127.0.0.1:{closed_port}/health") is None
+        # 端口上有服务器：拿到的是它的真实应答（200），不是代理的 503
+        assert VllmEndpoint._default_http_get(_PROXY_URL + "/health") == 200
+        assert VllmEndpoint._default_http_get_json(_PROXY_URL + "/v1/models") == {}
+        # 评测客户端：直连本机端点，拿到的是模型的回答，不是代理的 503
+        local = VllmEndpoint(
+            ServeSpec(model_path="/m/Qwen3-1.7B", port=fake_proxy.server_address[1],
+                      adapter_dir="/r/adapter"),
+            log_path=os.path.join(tmp, "proxy_client.log")).make_client()
+        assert local.is_real
+        reply = local._client.chat.completions.create(
+            model="qwen3-rl-base", messages=[{"role": "user", "content": "hi"}])
+        assert reply.choices[0].message.content == "Answer: 42"
+finally:
+    fake_proxy.shutdown()
+    fake_proxy.server_close()
 
 # (2) 服务器起了但 /v1/models 缺 LoRA 名：报错点名缺的模型，子进程被终止
 missing_proc = FakeProc()

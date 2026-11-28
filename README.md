@@ -90,6 +90,9 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
   同一张 GPU 上另起其他 vLLM；评测服务器若因显存不足起不来，先看
   日志里的 `[RL] GPU memory after training: ...` 一行确认训练显存
   已释放，再调低 `--rl-eval-gpu-mem-util`（默认 0.9）。
+- 评测端点只经 `127.0.0.1` 访问，不读环境变量里的 HTTP 代理
+  （`http_proxy` / `all_proxy`）。`.env` 里其他端点走不走代理仍由环境变量
+  决定，和以前一样。
 - `TASK_MODEL` 在 RL 模式下不生效：任务模型就是 `RL_MODEL_PATH` 指定的
   本地模型（反思模型仍走平时的端点）。
 - `rl` 块里的 `gpu_seconds` 只计训练调用；RL 模式下的标准评测仍走平时

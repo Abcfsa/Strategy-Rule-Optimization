@@ -159,23 +159,33 @@ class VllmEndpoint:
         self._log_file = None
 
     @staticmethod
-    def _default_http_get(url: str) -> Optional[int]:
+    def _loopback_get(url: str, timeout: float):
+        """GET 一个回环地址（127.0.0.1），不读环境变量里的 HTTP 代理。
+
+        httpx 默认读 HTTP_PROXY / ALL_PROXY。代理对连不上的端口会自己回一个
+        5xx，起服前的端口探测就把它当成"端口上已有服务器"了——训练全部跑完
+        之后才报错。抛出的异常由调用方处理。
+        """
+        import httpx  # 函数体内导入：本模块不硬依赖 httpx
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
+            return client.get(url)
+
+    @classmethod
+    def _default_http_get(cls, url: str) -> Optional[int]:
         """GET 一个 URL 返回状态码；连接失败（含未装 httpx）返回 None。
 
         健康轮询把任何异常都视作"还没就绪"，下一轮再试。
         """
         try:
-            import httpx  # 函数体内导入：本模块不硬依赖 httpx
-            return httpx.get(url, timeout=5.0).status_code
+            return cls._loopback_get(url, 5.0).status_code
         except Exception:
             return None
 
-    @staticmethod
-    def _default_http_get_json(url: str) -> Optional[dict]:
+    @classmethod
+    def _default_http_get_json(cls, url: str) -> Optional[dict]:
         """GET 一个 URL 返回解析后的 JSON；任何失败返回 None。"""
         try:
-            import httpx  # 函数体内导入：本模块不硬依赖 httpx
-            return httpx.get(url, timeout=10.0).json()
+            return cls._loopback_get(url, 10.0).json()
         except Exception:
             return None
 
@@ -183,11 +193,14 @@ class VllmEndpoint:
         """拉起 vllm serve，等到 /health 返回 200 并核对模型名。"""
         # 起服前先探端口：已有任何东西在答 /health 就拒绝启动（vLLM 绑定
         # 端口在启动末尾，健康轮询分不清新服务器和残留的旧服务器）
-        if self._http_get(self.base_url + "/health") is not None:
+        status = self._http_get(self.base_url + "/health")
+        if status is not None:
             raise EndpointStartupError(
                 f"port {self.spec.port} already has a server answering HTTP "
-                "requests; stop it or choose another port via RL_PORT / "
-                "--rl-port before starting the evaluation endpoint")
+                f"requests (GET /health returned HTTP {status}); stop it or "
+                "choose another port via RL_PORT / --rl-port before starting "
+                f"the evaluation endpoint. To find it: ss -ltnp | grep "
+                f"':{self.spec.port} '")
         cmd = build_serve_command(self.spec)
         self._log_file = open(self.log_path, "w", encoding="utf-8")
         try:
@@ -278,10 +291,11 @@ class VllmEndpoint:
 
     def make_client(self) -> "_OpenAIClient":
         """指向本端点的 SRO OpenAI 兼容客户端（base 与 LoRA 两个模型名
-        都经它访问）。"""
+        都经它访问）。本端点在 127.0.0.1 上，不读环境变量里的 HTTP 代理
+        （与端口探测、就绪轮询一致）。"""
         from sro.llm import _OpenAIClient  # 函数体内导入，见模块 docstring
         return _OpenAIClient(base_url=self.base_url + "/v1", api_key="EMPTY",
-                             backend="vllm")
+                             backend="vllm", trust_env=False)
 
     def __enter__(self) -> "VllmEndpoint":
         self.start()

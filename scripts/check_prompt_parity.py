@@ -89,7 +89,9 @@ def server_prompt_ids(base_url: str, model: str, messages: list[dict]) -> list[i
         "add_generation_prompt": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    resp = httpx.post(f"{base_url}/tokenize", json=body, timeout=60.0)
+    # 端点在 127.0.0.1 上：不读环境变量里的 HTTP 代理（代理会把请求答成 5xx）
+    with httpx.Client(trust_env=False, timeout=60.0) as client:
+        resp = client.post(f"{base_url}/tokenize", json=body)
     resp.raise_for_status()
     return [int(t) for t in resp.json()["tokens"]]
 
