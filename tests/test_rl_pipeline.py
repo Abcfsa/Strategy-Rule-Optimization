@@ -232,6 +232,29 @@ except EndpointStartupError:
     died = True
 assert died                                   # 进程提前退出：立刻报错，不等超时
 
+# 进程提前退出时，报错里除了日志末尾，还要带上日志里像是根因的行。真机上根因在很长的
+# 进度条之前，末尾 2000 字节里只剩外层的 "Engine core initialization failed"。
+died_log = os.path.join(tmp, "died.log")
+with open(died_log, "w", encoding="utf-8") as f:
+    f.write("INFO starting\n"
+            "(EngineCore pid=1) ERROR [core.py:1510] Traceback (most recent call last):\n"
+            "(EngineCore pid=1) ERROR [core.py:1510] RuntimeError: Ninja build failed. Ninja output:\n"
+            "(EngineCore pid=1) ERROR [core.py:1510] FAILED: [code=1] " + "x" * 600 + "\n"
+            "(EngineCore pid=1) ERROR [core.py:1510] nvcc fatal   : Unknown option '--compress-mode=size'\n"
+            "Capturing CUDA graphs: 100%|" + "#" * 2500 + "| 102/102\n"
+            "INFO shutting down\n")
+try:
+    wait_until_ready(lambda: False, lambda: False, timeout=60, poll_interval=2, log_path=died_log)
+    died_msg = ""
+except EndpointStartupError as e:
+    died_msg = str(e)
+assert "Unknown option '--compress-mode=size'" in died_msg, died_msg     # 根因那一行
+assert "Ninja build failed" in died_msg and "INFO starting" not in died_msg, died_msg
+assert "INFO shutting down" in died_msg, died_msg                        # 末尾仍然带着
+assert died_msg.index("Ninja build failed") < died_msg.index("INFO shutting down"), died_msg
+key_part = [line for line in died_msg.splitlines() if line.startswith("  | ")]
+assert 3 <= len(key_part) <= 10 and max(len(line) for line in key_part) <= 305, died_msg   # 超长的编译命令被截断
+
 class FakeProc:
     def __init__(self):
         self.terminated = False
@@ -256,8 +279,10 @@ class SeqHttp:
 
 MODELS_OK = {"data": [{"id": "qwen3-rl-base"}, {"id": "qwen3-rl-lora"}]}
 
+popen_envs = []
 ep = VllmEndpoint(spec, log_path=os.path.join(tmp, "serve.log"), startup_timeout=60,
-                  popen=lambda cmd, stdout, stderr: proc, http_get=SeqHttp(),
+                  popen=lambda cmd, stdout, stderr, **kw: popen_envs.append(kw.get("env")) or proc,
+                  http_get=SeqHttp(),
                   http_get_json=lambda url: MODELS_OK)
 try:
     with ep:
@@ -268,11 +293,23 @@ except RuntimeError:
 assert proc.terminated                      # with 块里抛异常也要停掉子进程
 assert ep.make_client().backend == "vllm"
 
+# (4) 评测服务子进程的环境：继承当前环境，并默认关掉 FlashInfer 采样
+#     （VLLM_USE_FLASHINFER_SAMPLER=0）。vLLM 默认用它采样，第一次用到时要现编译
+#     CUDA 代码；机器上的系统 nvcc 太旧就编不过，服务在预热阶段直接退出（真机上的
+#     第七个报错：nvcc fatal : Unknown option '--compress-mode=size'）。
+#     训练侧不受影响：TRL 要 processed logprobs，vLLM 在这种情况下本来就走自带的采样。
+assert popen_envs and popen_envs[0].get("VLLM_USE_FLASHINFER_SAMPLER") == "0", popen_envs
+assert popen_envs[0].get("PATH") == os.environ.get("PATH")
+from sro.rl.serving import serve_environment
+assert serve_environment({"PATH": "/bin"}) == {"PATH": "/bin", "VLLM_USE_FLASHINFER_SAMPLER": "0"}
+assert serve_environment({"PATH": "/bin", "VLLM_USE_FLASHINFER_SAMPLER": "1"}) == {
+    "PATH": "/bin", "VLLM_USE_FLASHINFER_SAMPLER": "1"}          # 用户显式设了的以用户为准
+
 # (1) 端口上已有服务器在答 /health：不拉子进程，报错点名端口
 occupied_proc, launched = FakeProc(), []
 try:
     VllmEndpoint(spec, log_path=os.path.join(tmp, "occupied.log"),
-                 popen=lambda cmd, stdout, stderr: launched.append(cmd) or occupied_proc,
+                 popen=lambda cmd, stdout, stderr, **kw: launched.append(cmd) or occupied_proc,
                  http_get=lambda url: 200,
                  http_get_json=lambda url: MODELS_OK).start()
     occupied = ""
@@ -375,7 +412,7 @@ assert fit_gpu_memory_utilization(0.9, 0, 80 * GiB) == 0.01             # 几乎
 missing_proc = FakeProc()
 try:
     VllmEndpoint(spec, log_path=os.path.join(tmp, "missing.log"),
-                 popen=lambda cmd, stdout, stderr: missing_proc, http_get=SeqHttp(),
+                 popen=lambda cmd, stdout, stderr, **kw: missing_proc, http_get=SeqHttp(),
                  http_get_json=lambda url: {"data": [{"id": "qwen3-rl-base"}]}).start()
     missing = ""
 except EndpointStartupError as e:
@@ -389,7 +426,7 @@ def flaky_models(url):
     models_seen.append(url)
     return None if len(models_seen) <= 2 else MODELS_OK
 with VllmEndpoint(spec, log_path=os.path.join(tmp, "flaky.log"), poll_interval=0.05,
-                  popen=lambda cmd, stdout, stderr: retry_proc,
+                  popen=lambda cmd, stdout, stderr, **kw: retry_proc,
                   http_get=SeqHttp(), http_get_json=flaky_models):
     pass
 assert len(models_seen) == 3                 # None×2 → 重试 → 第三次成功
@@ -403,7 +440,7 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     try:
         with VllmEndpoint(spec, log_path=os.path.join(tmp, "boom.log"),
-                          popen=lambda cmd, stdout, stderr: boom_proc, http_get=SeqHttp(),
+                          popen=lambda cmd, stdout, stderr, **kw: boom_proc, http_get=SeqHttp(),
                           http_get_json=lambda url: MODELS_OK):
             raise ValueError("body boom")
         body_exc = ""

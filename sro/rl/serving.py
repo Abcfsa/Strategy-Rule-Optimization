@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -83,6 +84,22 @@ def fit_gpu_memory_utilization(requested: float, free: Optional[int],
     return max(math.floor(fitted * 100) / 100, 0.01)
 
 
+# 评测服务子进程的环境变量默认值（用户在环境里显式设了的以用户为准）。
+# vLLM 默认用 FlashInfer 做 top-k / top-p 采样，第一次用到时要用 nvcc 现编译
+# 一段 CUDA 代码；系统上的 nvcc 太旧（或没有）时编不过，服务在预热阶段就
+# 退出（真机：nvcc fatal : Unknown option '--compress-mode=size'）。评测不
+# 需要它：训练侧的采样（TRL，processed logprobs）本来就走 vLLM 自带的实现。
+SERVE_ENV_DEFAULTS = {"VLLM_USE_FLASHINFER_SAMPLER": "0"}
+
+
+def serve_environment(base: Optional[dict] = None) -> dict:
+    """评测服务子进程的环境变量：当前环境加上默认值。纯函数。"""
+    env = dict(os.environ if base is None else base)
+    for key, value in SERVE_ENV_DEFAULTS.items():
+        env.setdefault(key, value)
+    return env
+
+
 def build_serve_command(spec: ServeSpec,
                         program: Optional[list[str]] = None) -> list[str]:
     """拼 vllm serve 的完整命令行。
@@ -122,6 +139,35 @@ def _read_log_tail(log_path: Optional[str], limit: int = 2000) -> str:
         return f"<log unreadable: {e}>"
 
 
+# 日志里像是根因的行：各种 ...Error、fatal、失败的编译步骤、traceback 的开头，
+# 以及 vLLM 显存不够时的那句 "is less than"
+_KEY_LINE = re.compile(r"\b\w*Error\b|\bfatal\b|FAILED|Traceback|No available memory|is less than")
+_KEY_LINE_LIMIT = 40
+_KEY_LINE_WIDTH = 300
+
+
+def _read_log_key_lines(log_path: Optional[str]) -> list:
+    """日志里像是根因的行：最多 _KEY_LINE_LIMIT 条，每条截到 _KEY_LINE_WIDTH 个字符。
+
+    启动失败的日志里，根因常常在很长的进度条之前，末尾 2000 字节里只剩外层的
+    "Engine core initialization failed"（真机上因此多来回了三次）。流式读整个
+    文件，内存不随日志大小增长；读不到就当没有。
+    """
+    out = []
+    if not log_path:
+        return out
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if _KEY_LINE.search(line):
+                    out.append(line.rstrip()[:_KEY_LINE_WIDTH])
+                    if len(out) >= _KEY_LINE_LIMIT:
+                        break
+    except OSError:
+        pass
+    return out
+
+
 def wait_until_ready(is_ready: Callable[[], bool],
                      process_alive: Callable[[], bool],
                      *,
@@ -132,17 +178,21 @@ def wait_until_ready(is_ready: Callable[[], bool],
                      log_path: Optional[str] = None) -> None:
     """轮询直到 is_ready() 为真；进程提前退出或超时则抛 EndpointStartupError。
 
-    每轮顺序固定：先查进程存活（提前退出立刻报错并附日志末尾，不等
-    超时），再查就绪，然后查超时（报错附超时秒数与日志路径），最后
-    sleep。is_ready / process_alive / sleep / clock 均可注入，测试用假
-    时钟驱动，不真等。
+    每轮顺序固定：先查进程存活（提前退出立刻报错，不等超时：附日志里像是
+    根因的行和日志末尾），再查就绪，然后查超时（报错附超时秒数、日志路径
+    与日志末尾），最后 sleep。is_ready / process_alive / sleep / clock 均可
+    注入，测试用假时钟驱动，不真等。
     """
     start = clock()
     while True:
         if not process_alive():
+            key_lines = _read_log_key_lines(log_path)
             raise EndpointStartupError(
                 "vllm serve exited before becoming ready; log: "
-                f"{log_path or '<not captured>'}\n{_read_log_tail(log_path)}")
+                f"{log_path or '<not captured>'}\n"
+                + ("".join(f"  | {line}\n" for line in key_lines)
+                   if key_lines else "")
+                + _read_log_tail(log_path))
         if is_ready():
             return
         elapsed = clock() - start
@@ -158,7 +208,8 @@ class VllmEndpoint:
     """一个 vllm serve 子进程的生命周期（上下文管理器）。
 
     start：先探端口（已有服务器在答就直接拒绝，见下）→ 打开日志文件 →
-    popen 拉起子进程（stdout/stderr 都进日志）→ 轮询 /health 直到 200 →
+    popen 拉起子进程（stdout/stderr 都进日志，环境见 serve_environment）→
+    轮询 /health 直到 200 →
     核对 /v1/models 里确实有本端点的模型名。vLLM 只在启动末尾才绑定
     HTTP 端口：若端口上已有一个健康服务器（默认 8000 正是用户平时用
     的端口），第一轮 /health 轮询会打到旧服务器上，评测跟着打到 404
@@ -236,7 +287,8 @@ class VllmEndpoint:
         self._log_file = open(self.log_path, "w", encoding="utf-8")
         try:
             self._proc = self._popen(cmd, stdout=self._log_file,
-                                     stderr=subprocess.STDOUT)
+                                     stderr=subprocess.STDOUT,
+                                     env=serve_environment())
             wait_until_ready(
                 is_ready=lambda: self._http_get(self.base_url + "/health") == 200,
                 process_alive=lambda: self._proc.poll() is None,
