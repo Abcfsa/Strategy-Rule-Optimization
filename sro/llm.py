@@ -312,8 +312,7 @@ class _OpenAIClient:
             c = getattr(delta, "content", None)
             if c:
                 parts.append(c)
-            r = (getattr(delta, "reasoning_content", None)
-                 or getattr(delta, "reasoning", None))
+            r = _OpenAIClient._reasoning_of(delta)   # reasoning（vLLM 0.32 起）/ reasoning_content
             if r:
                 reasoning_parts.append(r)
         return "".join(parts), "".join(reasoning_parts), finish
@@ -366,10 +365,27 @@ class _OpenAIClient:
         return base * jitter
 
     # Qwen3 官方思考预算收尾指令（budget 到点时注入，强制基于已有思考出答案）
-    _QWEN3_BUDGET_CLOSE = (
+    _QWEN3_BUDGET_HINT = (
         "Considering the limited time by the user, I have to give the "
-        "solution based on the thinking directly now.\n</think>\n\n"
+        "solution based on the thinking directly now."
     )
+    _QWEN3_BUDGET_CLOSE = _QWEN3_BUDGET_HINT + "\n</think>\n\n"
+
+    @staticmethod
+    def _reasoning_of(message) -> str:
+        """取响应消息里的思考文本；没有就返回空串。
+
+        vLLM 0.32 起这个字段叫 reasoning（它自己的扩展字段）；更早的 vLLM 和
+        多数其他服务叫 reasoning_content，vLLM 0.32 只在请求侧把它当弃用别名
+        保留。只读后者的话，新 vLLM 上的思考会被读成空：不走预算的调用丢掉
+        思考轨迹，走预算的调用续写前缀多出一个空行、被服务端以 400 拒绝
+        （真机 2026-11-29）。
+        """
+        for name in ("reasoning", "reasoning_content"):
+            value = getattr(message, name, None)
+            if value:
+                return value
+        return ""
 
     def _chat_vllm_budget(self, messages: list, kwargs: dict,
                           budget: int, timeout) -> str:
@@ -390,7 +406,7 @@ class _OpenAIClient:
         resp1 = self._client.chat.completions.create(
             messages=messages, timeout=timeout, **kw1)
         ch1 = resp1.choices[0]
-        reasoning = getattr(ch1.message, "reasoning_content", None) or ""
+        reasoning = self._reasoning_of(ch1.message)
         content = ch1.message.content or ""
         if ch1.finish_reason != "length":
             # 思考自然收尾（或答案已出）：无需第二段
@@ -402,11 +418,14 @@ class _OpenAIClient:
         if not reasoning and content.lstrip().startswith("<think>"):
             reasoning = content.split("<think>", 1)[1].split("</think>", 1)[0]
         # 思考解析器返回的是 <think> 与 </think> 之间的原文，首尾带换行（"<think>\n…\n"）。
-        # Qwen3 聊天模板渲染最后一条 assistant 消息时，会先剥掉思考段首尾的换行再输出。
-        # 前缀若原样带着这些换行，渲染结果就与发出的消息对不上，transformers 的
-        # continue_final_message 校验报 400（"final message does not appear in the
-        # chat"）。这里按模板的同一规则归一化，使渲染结果恰好等于下面这个前缀。
-        prefix = "<think>\n" + reasoning.strip("\n") + "\n" + self._QWEN3_BUDGET_CLOSE
+        # Qwen3 聊天模板渲染带 </think> 的 assistant 消息时，会把 <think> 与 </think>
+        # 之间的文字去掉首尾换行，再按 "<think>\n…\n</think>\n\n" 输出；transformers 的
+        # continue_final_message 校验要求我们发的原消息原样出现在渲染结果里，否则报 400
+        # （"final message does not appear in the chat"）。所以这里对"已有思考 + 收尾
+        # 指令"整体做同样的归一化。思考为空时尤其不能留下 "<think>\n\n"：多出的那个
+        # 空行在渲染结果里不存在，校验过不了。
+        thinking = (reasoning.strip("\n") + "\n" + self._QWEN3_BUDGET_HINT).strip("\n")
+        prefix = "<think>\n" + thinking + "\n</think>\n\n"
         msgs2 = messages + [{"role": "assistant", "content": prefix}]
         kw2 = dict(kwargs)
         kw2["max_tokens"] = max(256, total - budget)
@@ -421,7 +440,10 @@ class _OpenAIClient:
         kw2["extra_body"] = eb2
         resp2 = self._client.chat.completions.create(
             messages=msgs2, timeout=timeout, **kw2)
-        answer = resp2.choices[0].message.content or ""
+        # 前缀已经闭合 </think>，续写出来的一切都是答案。个别服务端配置会把续写内容
+        # 放进思考字段（content 为空），这时取思考字段，不能当成空回答。
+        msg2 = resp2.choices[0].message
+        answer = msg2.content or self._reasoning_of(msg2)
         return "<think>\n" + reasoning + "\n</think>\n\n" + answer
 
     def chat(self, model: str, system: str, user: str, *,
@@ -472,9 +494,10 @@ class _OpenAIClient:
                     messages=messages, timeout=timeout, **kwargs)
                 msg = resp.choices[0].message
                 content = msg.content or ""
-                # vLLM reasoning parser：思考在独立字段，重组完整轨迹
+                # vLLM reasoning parser：思考在独立字段（reasoning / reasoning_content），
+                # 重组完整轨迹
                 if self.backend == "vllm":
-                    reasoning = getattr(msg, "reasoning_content", None) or ""
+                    reasoning = self._reasoning_of(msg)
                     if reasoning:
                         return "<think>\n" + reasoning + "\n</think>\n\n" + content
                 return content

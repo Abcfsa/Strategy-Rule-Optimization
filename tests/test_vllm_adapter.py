@@ -96,18 +96,20 @@ print("zhipu path + generic glm path regression: OK")
 
 # ---- mock vllm server responses ----
 class FakeMessage:
-    def __init__(self, content, reasoning=None):
+    """field="reasoning_content"：vLLM 0.10 及多数其他服务的响应；
+    field="reasoning"：vLLM 0.32 起的响应（思考在 reasoning，没有 reasoning_content）。"""
+    def __init__(self, content, reasoning=None, field="reasoning_content"):
         self.content = content
-        self.reasoning_content = reasoning
+        setattr(self, field, reasoning)
 
 class FakeChoice:
-    def __init__(self, content, reasoning=None, finish="stop"):
-        self.message = FakeMessage(content, reasoning)
+    def __init__(self, content, reasoning=None, finish="stop", field="reasoning_content"):
+        self.message = FakeMessage(content, reasoning, field)
         self.finish_reason = finish
 
 class FakeResp:
-    def __init__(self, content, reasoning=None, finish="stop"):
-        self.choices = [FakeChoice(content, reasoning, finish)]
+    def __init__(self, content, reasoning=None, finish="stop", field="reasoning_content"):
+        self.choices = [FakeChoice(content, reasoning, finish, field)]
 
 class FakeCompletions:
     def __init__(self, scripted):
@@ -252,6 +254,53 @@ if _HAVE_JINJA:
     assert prompt.endswith(prefix)
     assert out.endswith("\n</think>\n\nThe answer is 2.") and "1+1 = 2. Next I need to" in out
     print("continue_final_message survives the server check (no reasoning parser): OK")
+
+    # case 8: vLLM 0.32 起响应里的思考字段改名为 reasoning（reasoning_content 只作为请求侧的
+    # 弃用别名保留）。只读 reasoning_content 会把思考读成空。真机 2026-11-29 上的 400：
+    # 第一段的思考读成空 → 续写前缀成了 "<think>\n\nConsidering…"；聊天模板把思考段首尾的
+    # 换行归一化之后，原消息在渲染结果里找不到。
+    # 8a: 不走预算的调用也要把思考轨迹重组出来
+    comp = FakeCompletions([FakeResp("Answer: 42", reasoning="2+2=4, times 10...", field="reasoning")])
+    c._client = FakeClient(comp)
+    out = c.chat("Qwen/Qwen3-8B", "sys", "user", enable_thinking=True, max_tokens=4096)
+    assert out == "<think>\n2+2=4, times 10...\n</think>\n\nAnswer: 42", out
+    # 8b: 走预算：第一段的思考要从 reasoning 里读出来并带进续写前缀
+    comp = FakeCompletions([
+        FakeResp(None, reasoning="\nOkay, the user asks 1+1.\n1+1 = 2. Next I need to",
+                 finish="length", field="reasoning"),
+        FakeResp("The answer is 2.", finish="stop", field="reasoning"),
+    ])
+    c._client = FakeClient(comp)
+    out = c.chat("Qwen/Qwen3-8B", "sys", "user", enable_thinking=True,
+                 max_tokens=4096, thinking_budget=2048)
+    prefix = comp.calls[1]["messages"][-1]["content"]
+    assert "1+1 = 2. Next I need to" in prefix, prefix          # 修复前：思考为空，前缀里没有它
+    assert _replay_continue_final_message(comp.calls[1]["messages"]).endswith(prefix)
+    assert out.endswith("\n</think>\n\nThe answer is 2.") and "1+1 = 2. Next I need to" in out, out
+    # 8c: 第一段确实读不到思考（修复前在 vLLM 0.32 上的情形）：前缀不能留下 "<think>\n\n"，
+    #     要能过服务端校验
+    comp = FakeCompletions([
+        FakeResp(None, reasoning=None, finish="length"),
+        FakeResp("The answer is 2.", finish="stop"),
+    ])
+    c._client = FakeClient(comp)
+    out = c.chat("Qwen/Qwen3-8B", "sys", "user", enable_thinking=True,
+                 max_tokens=4096, thinking_budget=2048)
+    prefix = comp.calls[1]["messages"][-1]["content"]
+    assert prefix.startswith("<think>\nConsidering the limited time"), prefix   # 修复前是 "<think>\n\nConsidering…"
+    assert _replay_continue_final_message(comp.calls[1]["messages"]).endswith(prefix)   # 修复前在这里抛（线上的 400）
+    assert out == "<think>\n\n</think>\n\nThe answer is 2.", out
+    # 8d: 续写段的前缀已经闭合 </think>，生成出来的一切都是答案；服务端若把续写内容放进了
+    #     思考字段（content 为空），不能当成空回答
+    comp = FakeCompletions([
+        FakeResp(None, reasoning="\npartial thinking", finish="length", field="reasoning"),
+        FakeResp(None, reasoning="The answer is 2.", finish="stop", field="reasoning"),
+    ])
+    c._client = FakeClient(comp)
+    out = c.chat("Qwen/Qwen3-8B", "sys", "user", enable_thinking=True,
+                 max_tokens=4096, thinking_budget=2048)
+    assert out.endswith("</think>\n\nThe answer is 2.") and "partial thinking" in out, out
+    print("vLLM 0.32 `reasoning` field (recombination + budget prefix): OK")
 else:
     print("SKIP continue_final_message replay: jinja2 not installed")
 
