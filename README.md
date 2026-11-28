@@ -94,6 +94,14 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
   `gradient_accumulation_steps`、`vllm_max_model_length`、`output_dir`、
   `seed`、`chat_template_kwargs`）。
 
-真机自检：`scripts/check_prompt_parity.py` 核对 RL 训练侧与评测侧的
-提示渲染 / 判分是否一致；`scripts/collect_results.py` 把多个 run 的
+真机自检分三步。先跑环境自检，它逐项报告 Python、各个库的版本、PyTorch 能否
+看到显卡、驱动版本、模型路径和端口，并指出问题出在哪，最后一行是 ENV OK
+才往下跑：
+
+```bash
+python scripts/rl_env_check.py --model-path /path/to/Qwen3-1.7B --port 8765
+```
+
+然后用 `scripts/check_prompt_parity.py` 核对 RL 训练侧与评测侧的提示渲染 /
+判分是否一致；跑完实验用 `scripts/collect_results.py` 把多个 run 的
 summary.json 汇成一张对比表。
