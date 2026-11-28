@@ -1,10 +1,13 @@
+# -*- coding: utf-8 -*-
 # 带 RL 模式（RL_MODE != off）才需要，装进项目虚拟环境；Python >= 3.11。
 # 版本对应 TRL 1.19.0（2026-11-25）声明的依赖范围。
 #
-# NVIDIA 驱动低于 580 的机器（例如 550）只能跑 CUDA 12 系的构建：CUDA 13 的
-# 构建要求驱动 >= 580。vLLM 默认发布的是 CUDA 12.9 构建，装的时候加上
-# PyTorch 的 cu129 源，torch 才会取到 CUDA 12.9 的版本：
-#   pip install -r requirements-rl.txt --extra-index-url https://download.pytorch.org/whl/cu129
+# 这一份适用于 NVIDIA 驱动 >= 580 的机器。它会装 vLLM 0.34.0，那是 CUDA 13 构建，
+# 而 CUDA 13 要驱动 >= 580。驱动低于 580 的机器（例如 550）不要用这一份，改用
+# requirements-rl-cu129.txt（vLLM 0.32.0+cu129，CUDA 12.9 构建）。
+#
+# 装完先跑环境自检（它会按驱动版本指出该用哪一份）：
+#   python scripts/rl_env_check.py --model-path <模型路径> --port 8765
 trl==1.19.0
 peft>=0.18.0
 vllm>=0.23.0,<0.35.0

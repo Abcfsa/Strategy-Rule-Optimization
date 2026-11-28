@@ -190,8 +190,10 @@ def check_trl_version(trl_module) -> str:
             f"RL_MODE=rl_only needs trl >= {TRL_MIN_VERSION} (this code was "
             f"written against trl {TRL_TESTED_VERSION}), but trl "
             f"{version or '<unknown version>'} is installed. Install the "
-            f"pinned versions into a Python >= 3.11 environment: "
-            f"pip install -r requirements-rl.txt")
+            f"pinned versions into a Python >= 3.11 environment with "
+            f"pip install -r requirements-rl.txt (NVIDIA driver >= 580) or "
+            f"pip install -r requirements-rl-cu129.txt (older drivers); then "
+            f"run python scripts/rl_env_check.py")
     if version != TRL_TESTED_VERSION:
         print(f"[WARN] this code was written against TRL {TRL_TESTED_VERSION}; "
               f"found TRL {version} (not tested)")

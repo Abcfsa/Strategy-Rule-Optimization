@@ -8,8 +8,14 @@
 [FAIL] 开头，后跟原因和改法；最后一行是 ENV OK 或 ENV PROBLEMS (n)，有问题
 时退出码为 1。没装 RL 依赖的机器（如开发机）也能跑，把缺的逐项报出来。
 
-脚本不 import sro（自检不该因为被检的包出问题而跑不起来），版本常量与
-sro/rl/trainer.py 保持一致。
+脚本不 import sro（自检不该因为被检的包出问题而跑不起来）。
+
+两张依赖表，按 NVIDIA 驱动选：
+- 驱动 >= 580：requirements-rl.txt（vLLM 0.34.0，CUDA 13 构建）。
+- 驱动 < 580：requirements-rl-cu129.txt（vLLM 0.32.0+cu129，CUDA 12.9 构建）。
+  vLLM 的默认构建是 CUDA 13（wheel 的依赖里带 nvidia-cutlass-dsl[cu13]），CUDA 13
+  的程序要驱动 580 及以上；能用的只有标了 +cu129 的变体，最新的是 0.32.0+cu129
+  （vLLM 0.33 起要求的 torch 2.14.0 只发布了 CUDA 12.6 和 13.0 两种构建）。
 """
 from __future__ import annotations
 
@@ -22,23 +28,26 @@ import sys
 from importlib import metadata, util
 from typing import Optional
 
-# 代码对照的版本（与 sro/rl/trainer.py 一致）
+# 代码对照的版本（TRL 的两个与 sro/rl/trainer.py 一致）
 TRL_TESTED_VERSION = "1.19.0"
 TRL_MIN_VERSION = "0.26.0"
-VLLM_TESTED_VERSION = "0.34.0"
+VLLM_TESTED_VERSION = "0.34.0"         # 代码对照的版本，CUDA 13 构建
+VLLM_CUDA129_VERSION = "0.32.0"        # 驱动低于 580 的机器能装出的最新配套版本
 VLLM_MIN_VERSION = "0.23.0"
-VLLM_MAX_VERSION = "0.35.0"          # 不含
+VLLM_MAX_VERSION = "0.35.0"            # 不含
 PEFT_MIN_VERSION = "0.18.0"
+DRIVER_FOR_CUDA13 = 580
 
-INSTALL_CMD = ("pip install -r requirements.txt -r requirements-rl.txt "
-               "--extra-index-url https://download.pytorch.org/whl/cu129")
+INSTALL_CMD_NEW_DRIVER = "pip install -r requirements.txt -r requirements-rl.txt"
+INSTALL_CMD_OLD_DRIVER = "pip install -r requirements.txt -r requirements-rl-cu129.txt"
 
-# RL 模式必需的包
+# RL 模式必需的包（torch 系的 torchvision / torchaudio 另有一致性检查）
 PACKAGES = ("torch", "transformers", "datasets", "accelerate", "peft", "trl", "vllm")
+TORCH_FAMILY = ("torchvision", "torchaudio")
 
 
 def version_tuple(version) -> tuple:
-    """把 '0.23.1' / '1.19.0.dev4' 这样的版本号变成整数元组（取前三段）。"""
+    """把 '0.23.1' / '1.19.0.dev4' / '0.32.0+cu129' 变成整数元组（取前三段）。"""
     digits, cur = [], ""
     for ch in str(version) + ".":
         if ch.isdigit():
@@ -47,6 +56,13 @@ def version_tuple(version) -> tuple:
             digits.append(int(cur))
             cur = ""
     return tuple(digits[:3])
+
+
+def build_tag(version) -> Optional[str]:
+    """版本号里的构建标签：'2.13.0+cu129' → 'cu129'，'2.14.0+cpu' → 'cpu'；
+    没有标签（PyPI 上的默认构建）返回 None。"""
+    text = str(version or "")
+    return text.split("+", 1)[1] if "+" in text else None
 
 
 def package_version(name: str) -> Optional[str]:
@@ -65,8 +81,18 @@ def required_driver_major(cuda_major: int) -> Optional[int]:
     if cuda_major == 12:
         return 525
     if cuda_major >= 13:
-        return 580
+        return DRIVER_FOR_CUDA13
     return None
+
+
+def install_cmd(driver_major: Optional[int]) -> str:
+    """按驱动版本给出该用的安装命令；驱动未知时两种都列。"""
+    if driver_major is None:
+        return (f"{INSTALL_CMD_NEW_DRIVER} (driver >= {DRIVER_FOR_CUDA13}) or "
+                f"{INSTALL_CMD_OLD_DRIVER} (older drivers)")
+    if driver_major < DRIVER_FOR_CUDA13:
+        return INSTALL_CMD_OLD_DRIVER
+    return INSTALL_CMD_NEW_DRIVER
 
 
 def gpu_table() -> tuple:
@@ -114,6 +140,27 @@ def torch_info() -> dict:
     return info
 
 
+def torch_family_info() -> dict:
+    """导入 torchvision / torchaudio，记下版本和导入错误。
+
+    torchvision 导入后再访问 torch.ops.torchvision.nms：它和 torch 不配套时，
+    这里抛的就是真机上见到的 "operator torchvision::nms does not exist"。
+    """
+    out = {}
+    for name in TORCH_FAMILY:
+        item = {"version": None, "error": None}
+        try:
+            mod = __import__(name)
+            item["version"] = getattr(mod, "__version__", None)
+            if name == "torchvision":
+                import torch
+                torch.ops.torchvision.nms
+        except Exception as e:
+            item["error"] = f"{type(e).__name__}: {e}"
+        out[name] = item
+    return out
+
+
 def judge_torch(info: dict, driver_major: Optional[int]) -> list:
     """根据 torch_info() 的结果和驱动版本给出 (级别, 说明) 列表。纯函数。
 
@@ -124,11 +171,11 @@ def judge_torch(info: dict, driver_major: Optional[int]) -> list:
     version, cuda = info.get("version"), info.get("cuda")
     if version is None:
         return [("FAIL", f"torch cannot be imported ({info.get('error')}). "
-                         f"Install with: {INSTALL_CMD}")]
+                         f"Install with: {install_cmd(driver_major)}")]
     visible = info.get("CUDA_VISIBLE_DEVICES")
     if cuda is None:
         return [("FAIL", f"torch {version} is a CPU-only build (torch.version.cuda is "
-                         f"None). Install a CUDA build: {INSTALL_CMD}")]
+                         f"None). Install a CUDA build: {install_cmd(driver_major)}")]
     major = int(str(cuda).split(".")[0])
     need = required_driver_major(major)
     if not info.get("available"):
@@ -136,7 +183,7 @@ def judge_torch(info: dict, driver_major: Optional[int]) -> list:
             findings.append((
                 "FAIL", f"torch {version} is built for CUDA {cuda}, which needs NVIDIA "
                         f"driver >= {need}; this machine has driver {driver_major}.x. "
-                        f"Install the CUDA 12.9 build: {INSTALL_CMD}"))
+                        f"Install a CUDA 12 build instead: {install_cmd(driver_major)}"))
         elif visible is not None and visible.strip() == "":
             findings.append((
                 "FAIL", "CUDA_VISIBLE_DEVICES is set to an empty string, so no GPU is "
@@ -162,6 +209,86 @@ def judge_torch(info: dict, driver_major: Optional[int]) -> list:
                         f"some operations"))
         if visible:
             findings.append(("OK", f"CUDA_VISIBLE_DEVICES={visible!r}"))
+    return findings
+
+
+def judge_torch_family(torch: dict, family: dict, driver_major: Optional[int]) -> list:
+    """torchvision / torchaudio 是否与 torch 配套。纯函数。
+
+    两处要对上：能导入（否则报 "operator torchvision::nms does not exist"），
+    构建标签与 torch 相同（都来自 PyPI 的默认构建，或都带同一个 +cuXXX）。
+    """
+    findings = []
+    torch_version = torch.get("version") or ""
+    torch_tag = build_tag(torch_version)
+    for name in TORCH_FAMILY:
+        item = family.get(name) or {}
+        version = item.get("version")
+        if item.get("error"):
+            findings.append((
+                "FAIL", f"{name} {version or ''} does not work with torch {torch_version} "
+                        f"({item['error']}). Reinstall torch, torchvision and torchaudio "
+                        f"together from one source: {install_cmd(driver_major)}"))
+        elif version is None:
+            findings.append(("FAIL", f"{name} is not installed; vLLM needs it. Install "
+                                     f"with: {install_cmd(driver_major)}"))
+        elif build_tag(version) != torch_tag:
+            findings.append((
+                "FAIL", f"{name} {version} and torch {torch_version} come from different "
+                        f"builds (the part after '+' must match). Reinstall torch, "
+                        f"torchvision and torchaudio together from one source: "
+                        f"{install_cmd(driver_major)}"))
+        else:
+            findings.append(("OK", f"{name} {version} matches torch {torch_version}"))
+    return findings
+
+
+def judge_vllm(version: Optional[str], driver_major: Optional[int],
+                cli_present: Optional[bool] = None) -> list:
+    """vLLM 的版本是否在代码支持的范围内，并且在这台机器的驱动上装对了构建。纯函数。"""
+    if not version:
+        return [("FAIL", f"vllm is not installed. Install with: {install_cmd(driver_major)}")]
+    findings = []
+    public = version.split("+", 1)[0]
+    if not (version_tuple(VLLM_MIN_VERSION) <= version_tuple(version)
+            < version_tuple(VLLM_MAX_VERSION)):
+        findings.append(("FAIL", f"vllm {version}: the code needs vllm >= {VLLM_MIN_VERSION} "
+                                 f"and < {VLLM_MAX_VERSION}. Install with: "
+                                 f"{install_cmd(driver_major)}"))
+        return findings
+    if driver_major is not None and driver_major < DRIVER_FOR_CUDA13:
+        if "+cu12" not in version:
+            # vLLM 的默认构建（不带 +cuXXX 后缀）是 CUDA 13，wheel 的依赖里带
+            # nvidia-cutlass-dsl[cu13]（2026-11-28 读 0.32.0 / 0.34.0 的 wheel 核对）
+            why = ("it pins torch 2.14.0, which is published for CUDA 12.6 and 13.0 "
+                   "only, and vLLM publishes no +cu129 variant of it"
+                   if version_tuple(version) >= version_tuple("0.33.0") else
+                   "the default build is CUDA 13")
+            findings.append((
+                "FAIL", f"vllm {version} is the default build and will not run here: {why}, "
+                        f"and CUDA 13 needs NVIDIA driver >= {DRIVER_FOR_CUDA13}; this "
+                        f"machine has driver {driver_major}.x. Install the CUDA 12.9 "
+                        f"variant instead (vLLM {VLLM_CUDA129_VERSION}+cu129): "
+                        f"{INSTALL_CMD_OLD_DRIVER}"))
+        elif public != VLLM_CUDA129_VERSION:
+            findings.append((
+                "WARN", f"vllm {version}: this code was written against {VLLM_TESTED_VERSION}; "
+                        f"on this driver the intended version is {VLLM_CUDA129_VERSION}+cu129 "
+                        f"(see requirements-rl-cu129.txt)"))
+        else:
+            findings.append((
+                "OK", f"vllm {version} (the CUDA 12.9 variant for drivers below "
+                      f"{DRIVER_FOR_CUDA13}; its serve CLI and /tokenize interface were "
+                      f"checked against its source, a training run on it has not been done)"))
+    elif version != VLLM_TESTED_VERSION:
+        findings.append(("WARN", f"vllm {version}: this code was written against "
+                                 f"{VLLM_TESTED_VERSION} and has not been tested with {version}"))
+    else:
+        findings.append(("OK", f"vllm {version}"))
+    if cli_present is False:
+        findings.append(("FAIL", "this vllm has no module vllm.entrypoints.cli.main; the "
+                                 "evaluation server is started through "
+                                 "`python -m vllm.entrypoints.cli.main serve`"))
     return findings
 
 
@@ -210,57 +337,49 @@ def judge_model_path(path: str) -> list:
 def run_checks(model_path: Optional[str], port: Optional[int]) -> list:
     """跑全部检查，返回 (级别, 说明) 列表。"""
     findings = []
-    py = sys.version_info
-    if py < (3, 11):
-        findings.append(("FAIL", f"Python {platform.python_version()}; the RL mode "
-                                 f"needs >= 3.11"))
+    if sys.version_info < (3, 11):
+        findings.append(("FAIL", f"Python {platform.python_version()}; the RL mode needs "
+                                 f">= 3.11"))
     else:
         findings.append(("OK", f"Python {platform.python_version()}"))
 
-    versions = {name: package_version(name) for name in PACKAGES}
-    missing = [n for n, v in versions.items() if v is None]
+    versions = {name: package_version(name) for name in PACKAGES + TORCH_FAMILY}
+    missing = [n for n in PACKAGES if versions[n] is None]
     if missing:
+        # 驱动版本决定装哪一份依赖表，所以先读一次显卡
+        _, driver_major = gpu_table()
         findings.append(("FAIL", f"packages not installed: {', '.join(missing)}. "
-                                 f"Install with: {INSTALL_CMD}"))
+                                 f"Install with: {install_cmd(driver_major)}"))
     for name in ("transformers", "datasets", "accelerate"):
         if versions[name]:
             findings.append(("OK", f"{name} {versions[name]}"))
 
     rows, driver_major = gpu_table()
-    findings.extend(judge_torch(torch_info(), driver_major))
+    torch = torch_info()
+    findings.extend(judge_torch(torch, driver_major))
+    if torch["version"] is not None:
+        findings.extend(judge_torch_family(torch, torch_family_info(), driver_major))
 
     trl = versions["trl"]
     if trl:
         if version_tuple(trl) < version_tuple(TRL_MIN_VERSION):
             findings.append(("FAIL", f"trl {trl} is too old: the code needs trl >= "
-                                     f"{TRL_MIN_VERSION}. Install with: {INSTALL_CMD}"))
+                                     f"{TRL_MIN_VERSION}. Install with: "
+                                     f"{install_cmd(driver_major)}"))
         elif trl != TRL_TESTED_VERSION:
             findings.append(("WARN", f"trl {trl}: this code was written against "
-                                     f"{TRL_TESTED_VERSION} and has not been tested with "
-                                     f"{trl}"))
+                                     f"{TRL_TESTED_VERSION} and has not been tested with {trl}"))
         else:
             findings.append(("OK", f"trl {trl}"))
-    vllm = versions["vllm"]
-    if vllm:
-        if not (version_tuple(VLLM_MIN_VERSION) <= version_tuple(vllm)
-                < version_tuple(VLLM_MAX_VERSION)):
-            findings.append(("FAIL", f"vllm {vllm}: the code needs vllm >= "
-                                     f"{VLLM_MIN_VERSION} and < {VLLM_MAX_VERSION}. "
-                                     f"Install with: {INSTALL_CMD}"))
-        elif vllm != VLLM_TESTED_VERSION:
-            findings.append(("WARN", f"vllm {vllm}: this code was written against "
-                                     f"{VLLM_TESTED_VERSION} and has not been tested with "
-                                     f"{vllm}"))
-        else:
-            findings.append(("OK", f"vllm {vllm}"))
+
+    cli_present = None
+    if versions["vllm"]:
         try:
-            present = util.find_spec("vllm.entrypoints.cli.main") is not None
+            cli_present = util.find_spec("vllm.entrypoints.cli.main") is not None
         except Exception:
-            present = False
-        if not present:
-            findings.append(("FAIL", "this vllm has no module vllm.entrypoints.cli.main; "
-                                     "the evaluation server is started through "
-                                     "`python -m vllm.entrypoints.cli.main serve`"))
+            cli_present = False
+    findings.extend(judge_vllm(versions["vllm"], driver_major, cli_present))
+
     peft = versions["peft"]
     if peft and version_tuple(peft) < version_tuple(PEFT_MIN_VERSION):
         findings.append(("FAIL", f"peft {peft}: the code needs peft >= {PEFT_MIN_VERSION}"))

@@ -1,0 +1,27 @@
+# -*- coding: utf-8 -*-
+# NVIDIA 驱动低于 580 的机器（例如 550）用这一份，代替 requirements-rl.txt。
+# 在 Python >= 3.11 的环境里、仓库根目录下：
+#     pip install -r requirements.txt -r requirements-rl-cu129.txt
+#
+# 为什么不能直接 pip install vllm：vLLM 的默认构建（PyPI 和 GitHub Release 上不带
+# 后缀的那个）是 CUDA 13，它的依赖里带 nvidia-cutlass-dsl[cu13]，而 CUDA 13 要
+# 驱动 >= 580。vLLM 安装文档里"默认构建是 CUDA 12.9"的说法与 wheel 的实际内容
+# 不符（2026-11-28 核对）。驱动低于 580 只能用标了 +cu129 的变体，最新的变体是
+# vLLM 0.32.0+cu129：vLLM 0.34.0 没有发布 CUDA 12 的变体，它要求的 torch 2.14.0
+# 也只有 CUDA 12.6 和 13.0 两种构建。
+#
+# torch、torchvision、torchaudio 必须来自同一个源，并且与 vLLM 的 CUDA 构建一致。
+# 混着装（比如 torch 换成了 +cu129，torchvision 还是 PyPI 上 CUDA 13 的默认构建）
+# 会在导入时报 "operator torchvision::nms does not exist"。
+#
+# 装完先跑环境自检，最后一行是 ENV OK 再训练：
+#     python scripts/rl_env_check.py --model-path <模型路径> --port 8765
+--extra-index-url https://download.pytorch.org/whl/cu129
+
+trl==1.19.0
+peft>=0.18.0
+transformers>=5.16.1,<5.20.0       # vLLM 0.32.0 的要求
+torch==2.13.0+cu129
+torchvision==0.28.0+cu129
+torchaudio==2.11.0+cu129
+vllm @ https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl

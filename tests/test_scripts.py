@@ -100,6 +100,53 @@ assert "do not support bf16" in text_of(no_bf16, "FAIL"), no_bf16
 old_driver = ec.judge_torch(torch_stub(), 520)         # CUDA 12 跑在 525 以下的驱动上
 assert "WARN" in levels(old_driver), old_driver
 
+# torch 系是否配套（真机上的第四个报错：operator torchvision::nms does not exist）
+assert ec.build_tag("2.13.0+cu129") == "cu129" and ec.build_tag("2.14.0+cpu") == "cpu"
+assert ec.build_tag("2.14.0") is None and ec.build_tag(None) is None
+assert ec.install_cmd(550) == ec.INSTALL_CMD_OLD_DRIVER and ec.install_cmd(580) == ec.INSTALL_CMD_NEW_DRIVER
+assert ec.INSTALL_CMD_OLD_DRIVER in ec.install_cmd(None) and ec.INSTALL_CMD_NEW_DRIVER in ec.install_cmd(None)
+
+def fam(version, error=None):
+    return {"version": version, "error": error}
+
+t129 = torch_stub(version="2.13.0+cu129", cuda="12.9")
+broken = ec.judge_torch_family(t129, {
+    "torchvision": fam("0.29.0", "RuntimeError: operator torchvision::nms does not exist"),
+    "torchaudio": fam("2.11.0+cu129")}, 550)
+assert "does not work with torch 2.13.0+cu129" in text_of(broken, "FAIL") \
+    and "together from one source" in text_of(broken, "FAIL"), broken
+assert "OK" in levels(broken) and len(broken) == 2, broken
+
+mixed = ec.judge_torch_family(t129, {
+    "torchvision": fam("0.28.0"), "torchaudio": fam("2.11.0+cu129")}, 550)   # 构建标签对不上
+assert "different builds" in text_of(mixed, "FAIL") and "OK" in levels(mixed), mixed
+
+same = ec.judge_torch_family(t129, {
+    "torchvision": fam("0.28.0+cu129"), "torchaudio": fam("2.11.0+cu129")}, 550)
+assert levels(same) == ["OK", "OK"], same
+same_default = ec.judge_torch_family(torch_stub(version="2.14.0", cuda="13.0"), {   # 都来自 PyPI 的默认构建，也算配套
+    "torchvision": fam("0.29.0"), "torchaudio": fam("2.11.0")}, 580)
+assert levels(same_default) == ["OK", "OK"], same_default
+assert "not installed" in text_of(ec.judge_torch_family(
+    t129, {"torchvision": fam(None), "torchaudio": fam(None)}, 550), "FAIL")
+
+# vLLM：版本范围，以及在这台机器的驱动上装的是不是对的构建
+# （vLLM 的默认构建是 CUDA 13：wheel 的依赖里带 nvidia-cutlass-dsl[cu13]）
+assert levels(ec.judge_vllm(None, 550)) == ["FAIL"]
+assert levels(ec.judge_vllm("0.10.0", 550)) == ["FAIL"]            # 低于代码支持的范围
+v34 = ec.judge_vllm("0.34.0", 550)                                 # 驱动 550 上的默认（CUDA 13）构建
+assert levels(v34) == ["FAIL"] and "will not run here" in text_of(v34, "FAIL") \
+    and "requirements-rl-cu129.txt" in text_of(v34, "FAIL"), v34
+v32_default = ec.judge_vllm("0.32.0", 550)                         # 0.32.0 的默认构建同样是 CUDA 13
+assert levels(v32_default) == ["FAIL"] and "default build" in text_of(v32_default, "FAIL"), v32_default
+assert levels(ec.judge_vllm("0.32.0+cu129", 550)) == ["OK"]         # 驱动 550 该用的那个 wheel
+assert levels(ec.judge_vllm("0.30.0+cu129", 550)) == ["WARN"]       # 是 CUDA 12 变体，但不是预定的那个
+assert levels(ec.judge_vllm("0.34.0", 580)) == ["OK"]
+assert levels(ec.judge_vllm("0.34.0", None)) == ["OK"]              # 驱动未知：只看版本
+assert levels(ec.judge_vllm("0.32.0+cu129", 580)) == ["WARN"]
+cli = ec.judge_vllm("0.34.0", 580, cli_present=False)
+assert levels(cli) == ["OK", "FAIL"] and "vllm.entrypoints.cli.main" in text_of(cli, "FAIL")
+
 # 端口：没人监听是 free，有人监听是 in use
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.bind(("127.0.0.1", 0))

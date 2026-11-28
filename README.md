@@ -57,18 +57,19 @@ python main.py --demo
 
 ## 带 RL 模式（可选）
 
-安装：RL 模式在上述安装之外，还需要在 Python >= 3.11 的环境里
-`pip install -r requirements-rl.txt`（TRL 1.19.0、peft >= 0.18、
-vLLM 0.23–0.34）。`RL_MODE=off`（默认）时完全不需要这些依赖。
-TRL 低于 0.26 时 RL 模式会在训练开始前报错并说明原因。
+安装分两种情况，按 NVIDIA 驱动版本选。都要 Python >= 3.11 的环境；
+`RL_MODE=off`（默认）时完全不需要这些依赖。TRL 低于 0.26 时 RL 模式会在训练
+开始前报错并说明原因。
 
-NVIDIA 驱动低于 580 的机器（例如 550）要装 CUDA 12 系的构建，CUDA 13 的
-构建在它上面跑不起来。vLLM 默认发布的就是 CUDA 12.9 构建，装的时候加上
-PyTorch 的 cu129 源即可：
+- **驱动 580 及以上**：`pip install -r requirements.txt -r requirements-rl.txt`。
+  装的是 TRL 1.19.0、peft >= 0.18、vLLM 0.34.0。
+- **驱动低于 580（例如 550）**：`pip install -r requirements.txt -r requirements-rl-cu129.txt`。
+  装的是 vLLM 0.32.0+cu129 和 CUDA 12.9 构建的 torch 2.13.0。
 
-```bash
-pip install -r requirements-rl.txt --extra-index-url https://download.pytorch.org/whl/cu129
-```
+vLLM 的默认构建是 CUDA 13，CUDA 13 的程序要驱动 580 及以上，所以老驱动上不能
+直接 `pip install vllm`，只能用标了 `+cu129` 的变体；最新的变体是 0.32.0+cu129。
+torch、torchvision、torchaudio 必须来自同一个源，并且与 vLLM 的 CUDA 构建一致。
+混着装会在导入时报 `operator torchvision::nms does not exist`。
 
 最短命令：
 
@@ -85,8 +86,8 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
 - `TASK_MODEL` 在 RL 模式下不生效：任务模型就是 `RL_MODEL_PATH` 指定的
   本地模型（反思模型仍走平时的端点）。
 - `rl` 块里的 `gpu_seconds` 只计训练调用；RL 模式下的标准评测仍走平时
-  的流程，开着 patterns 和动态学习时每道答错的测试题都会触发一次反思
-  模型调用，不计入 RL 采样数。
+  的流程，开着 patterns 和动态学习时每道未命中规律的测试题都会触发一次
+  反思模型调用（RL 模式下规律库是空的，也就是每道题一次），不计入 RL 采样数。
 - RL 模式下所有评测一律关思考，不受 `TASK_ENABLE_THINKING` 影响。
 - `RL_GRPO_OVERRIDES` 可透传额外的 `GRPOConfig` 字段；决定采样预算和
   思考开关的键会被拒绝（`max_steps`、`generation_batch_size`、
@@ -95,7 +96,8 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
   `seed`、`chat_template_kwargs`）。
 
 真机自检分三步。先跑环境自检，它逐项报告 Python、各个库的版本、PyTorch 能否
-看到显卡、驱动版本、模型路径和端口，并指出问题出在哪，最后一行是 ENV OK
+看到显卡、torch 与 torchvision / torchaudio 是否配套、vLLM 的构建是否适配本机
+驱动、模型路径和端口，并指出问题出在哪，最后一行是 ENV OK
 才往下跑：
 
 ```bash
