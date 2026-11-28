@@ -147,6 +147,75 @@ assert levels(ec.judge_vllm("0.32.0+cu129", 580)) == ["WARN"]
 cli = ec.judge_vllm("0.34.0", 580, cli_present=False)
 assert levels(cli) == ["OK", "FAIL"] and "vllm.entrypoints.cli.main" in text_of(cli, "FAIL")
 
+# torchcodec：vLLM 一被 import 就导入它（真机上的第五个报错：Could not load this
+# library: .../torchcodec/libtorchcodec_image.so）。vLLM 只要求 torchcodec >= 0.14，
+# 而 cu129 源里最新的是 0.16.0+cu129，pip 会改选 PyPI 上更高的 0.17.0（CUDA 13 构建）。
+def tc(version, error=None):
+    return {"version": version, "error": error}
+
+load_err = ("RuntimeError: Could not load this library: /home/u/env/lib/python3.11/"
+            "site-packages/torchcodec/libtorchcodec_image.so")
+wrong_tc = ec.judge_torchcodec(t129, tc("0.17.0", load_err), 550)    # 真机上的样子
+assert levels(wrong_tc) == ["FAIL"] and "torchcodec 0.17.0" in text_of(wrong_tc, "FAIL") \
+    and "torch 2.13.0+cu129" in text_of(wrong_tc, "FAIL") \
+    and "Could not load this library" in text_of(wrong_tc, "FAIL") \
+    and 'torchcodec==0.16.0+cu129' in text_of(wrong_tc, "FAIL") \
+    and "https://download.pytorch.org/whl/cu129" in text_of(wrong_tc, "FAIL"), wrong_tc
+unprobed = ec.judge_torchcodec(t129, tc("0.17.0"), 550)             # 没拿到导入错误，光看构建标签也要报
+assert levels(unprobed) == ["FAIL"] and 'torchcodec==0.16.0+cu129' in text_of(unprobed, "FAIL"), unprobed
+assert levels(ec.judge_torchcodec(t129, tc("0.16.0+cu129"), 550)) == ["OK"]      # cu129 源里配套的那个
+assert levels(ec.judge_torchcodec(t129, tc("0.16.0+cu129"), None)) == ["OK"]     # 驱动未知不影响
+
+default_torch = torch_stub(version="2.14.0", cuda="13.0")
+assert levels(ec.judge_torchcodec(default_torch, tc("0.17.0"), 580)) == ["OK"]    # 默认构建配默认构建
+swapped = ec.judge_torchcodec(default_torch, tc("0.16.0+cu129"), 580)            # 反过来对不上
+assert levels(swapped) == ["FAIL"] and "torchcodec==0.17.0" in text_of(swapped, "FAIL"), swapped
+
+broken_tc = ec.judge_torchcodec(t129, tc("0.16.0+cu129", load_err), 550)        # 标签对得上但导入失败
+assert levels(broken_tc) == ["FAIL"] and "torchcodec 0.16.0+cu129" in text_of(broken_tc, "FAIL") \
+    and "Could not load this library" in text_of(broken_tc, "FAIL") \
+    and 'torchcodec==0.16.0+cu129' in text_of(broken_tc, "FAIL"), broken_tc
+
+missing_tc = ec.judge_torchcodec(t129, tc(None), 550)
+assert levels(missing_tc) == ["FAIL"] and "torchcodec is not installed" in text_of(missing_tc, "FAIL") \
+    and ec.INSTALL_CMD_OLD_DRIVER in text_of(missing_tc, "FAIL"), missing_tc
+other_tag = ec.judge_torchcodec(torch_stub(version="2.13.0+cu128", cuda="12.8"), tc("0.17.0"), 550)
+assert levels(other_tag) == ["FAIL"] and "different builds" in text_of(other_tag, "FAIL"), other_tag
+
+# run_checks 只在装了 vLLM 时查 torchcodec（它是 vLLM 的依赖，不是 RL 模式自己的）；装了就一定查。
+# 环境读取函数换成固定返回值，断言的是 run_checks 自己的输出。
+import io, contextlib
+def fake_env(vllm, torchcodec, err):
+    table = {"torch": "2.13.0+cu129", "transformers": "5.19.0", "datasets": "4.0.0",
+             "accelerate": "1.12.0", "peft": "0.18.0", "trl": "1.19.0", "vllm": vllm,
+             "torchvision": "0.28.0+cu129", "torchaudio": "2.11.0+cu129", "torchcodec": torchcodec}
+    saved = {k: getattr(ec, k) for k in ("package_version", "gpu_table", "torch_info",
+                                         "torch_family_info", "torchcodec_import_error")}
+    try:
+        ec.package_version = table.get
+        ec.gpu_table = lambda: ([], 550)
+        ec.torch_info = lambda: t129
+        ec.torch_family_info = lambda: {}
+        ec.torchcodec_import_error = lambda: err
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ec.run_checks(None, None)
+    finally:
+        for k, v in saved.items():
+            setattr(ec, k, v)
+
+def tc_findings(out):
+    return [(lvl, t) for lvl, t in out if "torchcodec" in t]
+
+bad_env = fake_env("0.32.0+cu129", "0.17.0", load_err)
+assert len(tc_findings(bad_env)) == 1 and tc_findings(bad_env)[0][0] == "FAIL" \
+    and "torchcodec 0.17.0" in tc_findings(bad_env)[0][1] \
+    and 'torchcodec==0.16.0+cu129' in tc_findings(bad_env)[0][1], bad_env
+good_env = fake_env("0.32.0+cu129", "0.16.0+cu129", None)
+assert [lvl for lvl, _ in tc_findings(good_env)] == ["OK"] \
+    and "matches torch 2.13.0+cu129 and imports" in tc_findings(good_env)[0][1], good_env
+no_vllm = fake_env(None, None, "ModuleNotFoundError: No module named 'torchcodec'")
+assert tc_findings(no_vllm) == [], no_vllm                                  # 没装 vLLM 时不查
+
 # 端口：没人监听是 free，有人监听是 in use
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.bind(("127.0.0.1", 0))

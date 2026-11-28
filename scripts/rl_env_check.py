@@ -37,11 +37,16 @@ VLLM_MIN_VERSION = "0.23.0"
 VLLM_MAX_VERSION = "0.35.0"            # 不含
 PEFT_MIN_VERSION = "0.18.0"
 DRIVER_FOR_CUDA13 = 580
+# torchcodec：vLLM 一被 import 就导入它。vLLM 对它的要求是 torchcodec >= 0.14（没有
+# 上限），pip 在 PyPI 和 cu129 源之间取版本号最高的：PyPI 上是 0.17.0，cu129 源里
+# 最新的是 0.16.0+cu129（2026-11-28 核对），所以老驱动上必须显式钉住。
+TORCHCODEC_CUDA129_VERSION = "0.16.0+cu129"     # 配 torch 2.13.0+cu129
+TORCHCODEC_DEFAULT_VERSION = "0.17.0"           # PyPI 的默认构建，配 PyPI 上的默认 torch
 
 INSTALL_CMD_NEW_DRIVER = "pip install -r requirements.txt -r requirements-rl.txt"
 INSTALL_CMD_OLD_DRIVER = "pip install -r requirements.txt -r requirements-rl-cu129.txt"
 
-# RL 模式必需的包（torch 系的 torchvision / torchaudio 另有一致性检查）
+# RL 模式必需的包（torch 系的 torchvision / torchaudio / torchcodec 另有一致性检查）
 PACKAGES = ("torch", "transformers", "datasets", "accelerate", "peft", "trl", "vllm")
 TORCH_FAMILY = ("torchvision", "torchaudio")
 
@@ -161,6 +166,20 @@ def torch_family_info() -> dict:
     return out
 
 
+def torchcodec_import_error() -> Optional[str]:
+    """导入 vLLM 用到的 torchcodec 入口，出错时返回错误文本。
+
+    导入 torchcodec 时它会加载自己的 libtorchcodec_image.so；与 torch 不配套时，
+    这里抛的就是真机上见到的 "Could not load this library: .../torchcodec/
+    libtorchcodec_image.so"。
+    """
+    try:
+        from torchcodec.decoders import ImageDecoder  # noqa: F401
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
 def judge_torch(info: dict, driver_major: Optional[int]) -> list:
     """根据 torch_info() 的结果和驱动版本给出 (级别, 说明) 列表。纯函数。
 
@@ -241,6 +260,53 @@ def judge_torch_family(torch: dict, family: dict, driver_major: Optional[int]) -
         else:
             findings.append(("OK", f"{name} {version} matches torch {torch_version}"))
     return findings
+
+
+def torchcodec_fix(torch_tag: Optional[str]) -> Optional[str]:
+    """让 torchcodec 与 torch 的构建配套的命令；不是两张依赖表装出来的构建时返回 None。"""
+    if torch_tag == "cu129":
+        return (f"pip install --no-deps --force-reinstall "
+                f"--index-url https://download.pytorch.org/whl/cu129 "
+                f'"torchcodec=={TORCHCODEC_CUDA129_VERSION}"')
+    if torch_tag is None:
+        return (f'pip install --no-deps --force-reinstall "torchcodec=='
+                f'{TORCHCODEC_DEFAULT_VERSION}"')
+    return None
+
+
+def judge_torchcodec(torch: dict, item: dict, driver_major: Optional[int]) -> list:
+    """torchcodec 装了没、能否导入、是否与 torch 配套。纯函数。
+
+    vLLM 一被 import 就导入 torchcodec，所以它有问题时 `import trl.trainer.grpo_trainer`
+    直接失败，报 "Could not load this library: .../torchcodec/libtorchcodec_image.so"
+    （真机上的第五个报错）。vLLM 对它的要求没有上限，pip 会越过 cu129 源里较低的
+    0.16.0+cu129，选 PyPI 上更高的 0.17.0，那是 CUDA 13 构建。
+    """
+    torch_version = torch.get("version") or ""
+    torch_tag = build_tag(torch_version)
+    version, error = item.get("version"), item.get("error")
+    if version is None:
+        return [("FAIL", "torchcodec is not installed; vLLM imports it as soon as vLLM is "
+                         "imported, so nothing that imports vLLM or trl will start. "
+                         f"Install with: {install_cmd(driver_major)}")]
+    detail = f" ({error})" if error else ""
+    if build_tag(version) != torch_tag:
+        fix = torchcodec_fix(torch_tag)
+        how = (f"Install the build that matches torch: {fix}" if fix else
+               "Reinstall torchcodec from the index torch was installed from")
+        return [(
+            "FAIL", f"torchcodec {version} does not work with torch {torch_version}{detail}: "
+                    f"they come from different builds (the part after '+' must match; the "
+                    f"build without one is the default CUDA 13 build). vLLM imports "
+                    f"torchcodec as soon as it is imported, so nothing that imports vLLM "
+                    f"or trl will start. {how}")]
+    if error:
+        return [(
+            "FAIL", f"torchcodec {version} matches torch {torch_version} but cannot be "
+                    f"imported ({error}). vLLM imports torchcodec as soon as it is imported, "
+                    f"so nothing that imports vLLM or trl will start. Reinstall it: "
+                    f"{torchcodec_fix(torch_tag) or install_cmd(driver_major)}")]
+    return [("OK", f"torchcodec {version} matches torch {torch_version} and imports")]
 
 
 def judge_vllm(version: Optional[str], driver_major: Optional[int],
@@ -359,6 +425,10 @@ def run_checks(model_path: Optional[str], port: Optional[int]) -> list:
     findings.extend(judge_torch(torch, driver_major))
     if torch["version"] is not None:
         findings.extend(judge_torch_family(torch, torch_family_info(), driver_major))
+        if versions["vllm"]:                      # torchcodec 是 vLLM 的依赖，不是 RL 模式自己的
+            findings.extend(judge_torchcodec(torch, {
+                "version": package_version("torchcodec"),
+                "error": torchcodec_import_error()}, driver_major))
 
     trl = versions["trl"]
     if trl:

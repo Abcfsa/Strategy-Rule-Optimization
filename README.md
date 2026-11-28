@@ -64,12 +64,19 @@ python main.py --demo
 - **驱动 580 及以上**：`pip install -r requirements.txt -r requirements-rl.txt`。
   装的是 TRL 1.19.0、peft >= 0.18、vLLM 0.34.0。
 - **驱动低于 580（例如 550）**：`pip install -r requirements.txt -r requirements-rl-cu129.txt`。
-  装的是 vLLM 0.32.0+cu129 和 CUDA 12.9 构建的 torch 2.13.0。
+  装的是 vLLM 0.32.0+cu129 和 CUDA 12.9 构建的 torch 2.13.0、torchcodec 0.16.0+cu129。
 
 vLLM 的默认构建是 CUDA 13，CUDA 13 的程序要驱动 580 及以上，所以老驱动上不能
 直接 `pip install vllm`，只能用标了 `+cu129` 的变体；最新的变体是 0.32.0+cu129。
-torch、torchvision、torchaudio 必须来自同一个源，并且与 vLLM 的 CUDA 构建一致。
-混着装会在导入时报 `operator torchvision::nms does not exist`。
+torch、torchvision、torchaudio、torchcodec 必须来自同一个源，并且与 vLLM 的 CUDA
+构建一致。混着装会在导入时报 `operator torchvision::nms does not exist`，或者
+`Could not load this library: .../torchcodec/libtorchcodec_image.so`。torchcodec 尤其
+容易装错：vLLM 对它的要求没有上限，pip 会越过 cu129 源里较低的 0.16.0+cu129，
+选 PyPI 上更高的 0.17.0（CUDA 13 构建）。已经这样装了的机器上只换它一个：
+
+```bash
+pip install --no-deps --index-url https://download.pytorch.org/whl/cu129 "torchcodec==0.16.0+cu129"
+```
 
 最短命令：
 
@@ -96,7 +103,7 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
   `seed`、`chat_template_kwargs`）。
 
 真机自检分三步。先跑环境自检，它逐项报告 Python、各个库的版本、PyTorch 能否
-看到显卡、torch 与 torchvision / torchaudio 是否配套、vLLM 的构建是否适配本机
+看到显卡、torch 与 torchvision / torchaudio / torchcodec 是否配套、vLLM 的构建是否适配本机
 驱动、模型路径和端口，并指出问题出在哪，最后一行是 ENV OK
 才往下跑：
 

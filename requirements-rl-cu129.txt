@@ -14,6 +14,13 @@
 # 混着装（比如 torch 换成了 +cu129，torchvision 还是 PyPI 上 CUDA 13 的默认构建）
 # 会在导入时报 "operator torchvision::nms does not exist"。
 #
+# torchcodec 同理，而且光靠 pip 装不对：vLLM 对它的要求是 torchcodec >= 0.14（没有
+# 上限），pip 在 PyPI 和 cu129 源之间取版本号最高的。PyPI 上是 0.17.0，cu129 源里
+# 最新的是 0.16.0+cu129，于是装进来的是 CUDA 13 构建的 0.17.0；vLLM 一被 import 就
+# 导入它，报 "Could not load this library: .../torchcodec/libtorchcodec_image.so"。
+# 已经这样装了的机器上单独换掉它（不动其他包）：
+#     pip install --no-deps --index-url https://download.pytorch.org/whl/cu129 "torchcodec==0.16.0+cu129"
+#
 # 装完先跑环境自检，最后一行是 ENV OK 再训练：
 #     python scripts/rl_env_check.py --model-path <模型路径> --port 8765
 --extra-index-url https://download.pytorch.org/whl/cu129
@@ -24,4 +31,5 @@ transformers>=5.16.1,<5.20.0       # vLLM 0.32.0 的要求
 torch==2.13.0+cu129
 torchvision==0.28.0+cu129
 torchaudio==2.11.0+cu129
+torchcodec==0.16.0+cu129
 vllm @ https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl
