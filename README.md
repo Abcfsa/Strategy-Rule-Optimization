@@ -60,6 +60,15 @@ python main.py --demo
 安装：RL 模式在上述安装之外，还需要在 Python >= 3.11 的环境里
 `pip install -r requirements-rl.txt`（TRL 1.19.0、peft >= 0.18、
 vLLM 0.23–0.34）。`RL_MODE=off`（默认）时完全不需要这些依赖。
+TRL 低于 0.26 时 RL 模式会在训练开始前报错并说明原因。
+
+NVIDIA 驱动低于 580 的机器（例如 550）要装 CUDA 12 系的构建，CUDA 13 的
+构建在它上面跑不起来。vLLM 默认发布的就是 CUDA 12.9 构建，装的时候加上
+PyTorch 的 cu129 源即可：
+
+```bash
+pip install -r requirements-rl.txt --extra-index-url https://download.pytorch.org/whl/cu129
+```
 
 最短命令：
 

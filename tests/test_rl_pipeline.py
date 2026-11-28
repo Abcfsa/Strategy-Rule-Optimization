@@ -724,3 +724,44 @@ if has_cuda:
     print(f"gpu release order: base={base / MiB:.1f} MiB, "
           f"new-order after={after / MiB:.1f} MiB, old-order stale={stale / MiB:.1f} MiB")
 print("final fix wave: OK")
+
+# ---------------------------------------------------------------------------
+# TRL 版本检查（真机上的第二个报错：机器上装着 TRL 0.23.1，报出来的是一条
+# 看不出原因的 TypeError）。check_trl_version 不依赖 trl，用带 __version__
+# 的假模块测。
+# ---------------------------------------------------------------------------
+import contextlib
+from sro.rl.trainer import (TRL_MIN_VERSION, TRL_TESTED_VERSION, check_trl_version,
+                            library_versions, version_tuple)
+
+assert version_tuple("0.23.1") == (0, 23, 1) and version_tuple("1.19.0") == (1, 19, 0)
+assert version_tuple("1.19.0.dev4") == (1, 19, 0) and version_tuple("") == ()
+
+for bad in ("0.23.1", "0.25.0", "", None):       # 缺必需参数的版本、未知版本都要拦
+    try:
+        check_trl_version(SimpleNamespace(__version__=bad)); rejected = ""
+    except RuntimeError as e:
+        rejected = str(e)
+    assert rejected, bad
+    assert (f"trl >= {TRL_MIN_VERSION}" in rejected
+            and "requirements-rl.txt" in rejected), rejected
+
+buf = io.StringIO()                                # 对照过的版本：不告警
+with contextlib.redirect_stdout(buf):
+    assert (check_trl_version(SimpleNamespace(__version__=TRL_TESTED_VERSION))
+            == TRL_TESTED_VERSION)
+assert buf.getvalue() == "", buf.getvalue()
+
+buf = io.StringIO()                                # 字段齐全但没对照核过的版本：告警后放行
+with contextlib.redirect_stdout(buf):
+    assert check_trl_version(SimpleNamespace(__version__="0.26.0")) == "0.26.0"
+    assert check_trl_version(SimpleNamespace(__version__="9.9.9")) == "9.9.9"
+assert "[WARN]" in buf.getvalue() and TRL_TESTED_VERSION in buf.getvalue()
+
+assert algorithm_record(SimpleNamespace(loss_type="dapo", beta=0.0)) == \
+    {"loss_type": "dapo", "beta": 0.0}             # 已安装的 TRL 缺字段时跳过，不抛错
+
+versions = library_versions()                      # 五个包名都在，没装的记 None
+assert list(versions) == ["trl", "vllm", "peft", "torch", "transformers"]
+assert all(v is None or isinstance(v, str) for v in versions.values())
+print("trl version guard: OK")

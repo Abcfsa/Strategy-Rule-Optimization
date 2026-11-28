@@ -60,6 +60,14 @@ ALGORITHM_KEYS = (
     "vllm_max_model_length",
 )
 
+# 代码对照的 TRL 版本，以及能跑的最低版本。GRPOConfig 从 0.25 起才有
+# chat_template_kwargs、0.26 起才有 vllm_max_model_length 和
+# vllm_importance_sampling_mode，更旧的版本连参数都收不下（真机上装着 0.23.1
+# 时报的是一条看不出原因的 TypeError）。0.26 到 1.19 之间的版本字段齐全，
+# 但内部实现没有对照核过，只告警不拦。
+TRL_TESTED_VERSION = "1.19.0"
+TRL_MIN_VERSION = "0.26.0"
+
 
 @dataclass
 class TrainOutcome:
@@ -156,8 +164,53 @@ def build_lora_config(cfg: Config) -> "peft.LoraConfig":
 
 
 def algorithm_record(grpo_config) -> dict:
-    """从 GRPOConfig（或任何带同名字段的对象）取 ALGORITHM_KEYS 的字段。"""
-    return {key: getattr(grpo_config, key) for key in ALGORITHM_KEYS}
+    """从 GRPOConfig（或任何带同名字段的对象）取 ALGORITHM_KEYS 的字段。
+
+    已安装的 TRL 没有某个字段时跳过它（版本之间字段有增减），不抛错。
+    """
+    return {key: getattr(grpo_config, key) for key in ALGORITHM_KEYS
+            if hasattr(grpo_config, key)}
+
+
+def version_tuple(version: str) -> tuple:
+    """把 '0.23.1' / '1.19.0.dev4' 这样的版本号变成整数元组（取前三段）。"""
+    import re
+    return tuple(int(x) for x in re.findall(r"\d+", str(version))[:3])
+
+
+def check_trl_version(trl_module) -> str:
+    """返回已安装的 TRL 版本号；低于 TRL_MIN_VERSION 时抛 RuntimeError。
+
+    错误信息里写明最低版本和装法。高于最低版本但不是对照过的版本时打一行
+    英文告警后继续。
+    """
+    version = str(getattr(trl_module, "__version__", "") or "")
+    if version_tuple(version) < version_tuple(TRL_MIN_VERSION):
+        raise RuntimeError(
+            f"RL_MODE=rl_only needs trl >= {TRL_MIN_VERSION} (this code was "
+            f"written against trl {TRL_TESTED_VERSION}), but trl "
+            f"{version or '<unknown version>'} is installed. Install the "
+            f"pinned versions into a Python >= 3.11 environment: "
+            f"pip install -r requirements-rl.txt")
+    if version != TRL_TESTED_VERSION:
+        print(f"[WARN] this code was written against TRL {TRL_TESTED_VERSION}; "
+              f"found TRL {version} (not tested)")
+    return version
+
+
+def library_versions() -> dict:
+    """已安装的 trl / vllm / peft / torch / transformers 版本；没装的记 None。
+
+    写进训练结果，真机上的报错和结果文件才能对上是哪一套库跑出来的。
+    """
+    from importlib import metadata
+    out: dict = {}
+    for pkg in ("trl", "vllm", "peft", "torch", "transformers"):
+        try:
+            out[pkg] = metadata.version(pkg)
+        except Exception:
+            out[pkg] = None
+    return out
 
 
 def shutdown_generation_engine(trainer) -> None:
@@ -240,6 +293,9 @@ def train(model_path: str, rows: list[dict], reward_func,
             "(check the train split / quotas)")
     import trl
 
+    # 版本不对就直接停下并说明原因：更旧的 TRL 连下面的参数都收不下，
+    # 报出来的是一条看不出原因的 TypeError。
+    check_trl_version(trl)
     # 1. prompt token 数：vLLM 开启时按最长 prompt + 生成预算向上取整到
     #    128 的倍数作为上下文上限，否则不传（transformers 生成无需预算）
     counts = prompt_token_counts(model_path, rows)
@@ -279,6 +335,7 @@ def train(model_path: str, rows: list[dict], reward_func,
         captured["generation_batch_size"] = trainer.args.generation_batch_size
         captured["log_history"] = list(trainer.state.log_history)
         captured["algorithm"] = algorithm_record(trainer.args)
+        captured["algorithm"]["library_versions"] = library_versions()
     finally:
         # 5. 释放显存（成功失败都执行）。三句顺序不可换：
         #    停引擎 → 断引用 → 回收清缓存。trainer 还被本帧局部（以及
