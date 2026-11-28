@@ -360,6 +360,17 @@ finally:
     fake_proxy.shutdown()
     fake_proxy.server_close()
 
+# (1c) 评测服务的显存占比要按启动时的空闲显存收缩。vLLM 启动时就检查"空闲 >= 占比 × 总量"，
+#      不够直接退出（0.32.0 的 request_memory）；GPU 上还有别的进程、或训练进程自己没放干净时，
+#      默认的 0.9 会要得比空闲的还多（真机：70.89 GiB 空闲 / 79.14 GiB，0.9 × 79.14 = 71.23）。
+from sro.rl.serving import fit_gpu_memory_utilization
+GiB = 1 << 30
+assert fit_gpu_memory_utilization(0.9, int(70.89 * GiB), int(79.14 * GiB)) == 0.86    # 真机的读数
+assert fit_gpu_memory_utilization(0.9, 78 * GiB, 80 * GiB) == 0.9       # 空闲够用：不动配置值
+assert fit_gpu_memory_utilization(0.5, 70 * GiB, 80 * GiB) == 0.5       # 配置值本来就小于空闲
+assert fit_gpu_memory_utilization(0.9, None, None) == 0.9               # 读不到显存信息：用配置值
+assert fit_gpu_memory_utilization(0.9, 0, 80 * GiB) == 0.01             # 几乎没剩：不报负数或 0
+
 # (2) 服务器起了但 /v1/models 缺 LoRA 名：报错点名缺的模型，子进程被终止
 missing_proc = FakeProc()
 try:
@@ -453,10 +464,14 @@ from sro import Strategy
 from sro.engine import _default_prompt
 from sro.rl.pipeline import rl_summary_block, run_eval_with_empty_strategy, run_rl_only, starting_strategy_text
 
-events, clients_seen = [], []
+import sro.rl.pipeline as P
+_real_gpu_free = P.gpu_free_memory
+P.gpu_free_memory = lambda: (78 * GiB, 80 * GiB)    # 测试里显存读数固定，结果不随本机显卡变化
+events, clients_seen, utils_seen = [], [], []
 class FakeEndpoint:
     def __init__(self, spec, log_path):
         self.spec = spec
+        utils_seen.append(spec.gpu_memory_utilization)
     def __enter__(self):
         events.append(("serve", self.spec.model_path, self.spec.adapter_dir, self.spec.port))
         return self
@@ -526,6 +541,20 @@ res = run_rl_only(eng, train, eval_set, dataset="gsm8k", eval_name="test", cfg=c
 assert res.initial_baseline is None and res.samples["initial_baseline"] == 0
 assert not any(e[0] == "eval" and e[1] == "qwen3-rl-base" for e in events)
 assert rl_summary_block(res, cfg)["accuracy"]["initial"] is None
+assert utils_seen == [0.9, 0.9], utils_seen            # 空闲充足：用配置值
+
+# 评测服务的显存占比按启动时的空闲显存收缩：训练结束后 GPU 上只剩 70/80 空闲时，
+# 0.9 起不来（vLLM 启动时检查"空闲 >= 占比 × 总量"），改要 70/80 − 3% 余量
+utils_seen.clear()
+P.gpu_free_memory = lambda: (70 * GiB, 80 * GiB)
+mem_out = io.StringIO()
+with contextlib.redirect_stdout(mem_out):
+    run_rl_only(eng, train, eval_set, dataset="gsm8k", eval_name="test", cfg=cfg, seed=7,
+                run_dir=os.path.join(tmp, "run_mem"), skip_initial_baseline=True,
+                run_phase2=fake_phase2, phase_fn=fake_phase, endpoint_factory=FakeEndpoint)
+P.gpu_free_memory = lambda: (78 * GiB, 80 * GiB)
+assert utils_seen == [0.84], utils_seen                # 0.875 − 0.03 = 0.845 → 0.84
+assert "instead of 0.9" in mem_out.getvalue() and "vllm serve" in mem_out.getvalue(), mem_out.getvalue()
 
 # 评测中途抛异常：端点被停掉，client 和 model 恢复原值，异常原样上抛
 events.clear()

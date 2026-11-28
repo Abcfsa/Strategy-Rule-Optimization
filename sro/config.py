@@ -109,7 +109,7 @@ DEFAULTS = {
     "RL_LOSS_TYPE": "dapo",
     "RL_USE_VLLM": "true",          # 训练时用 vLLM 采样；false=transformers 生成
     "RL_VLLM_GPU_MEM_UTIL": "0.25", # 训练进程里 vLLM 的显存占比
-    "RL_EVAL_GPU_MEM_UTIL": "0.9",  # 评测端点（vllm serve）的显存占比
+    "RL_EVAL_GPU_MEM_UTIL": "0.9",  # 评测端点（vllm serve）的显存占比上限，起服务前按空闲显存收缩
     "RL_PORT": "8000",              # 评测端点的端口
     "RL_GRPO_OVERRIDES": "{}",      # JSON，透传给 GRPOConfig
 }
@@ -212,7 +212,7 @@ class Config:
     rl_loss_type: str = "dapo"
     rl_use_vllm: bool = True        # 训练时用 vLLM 采样；False=transformers 生成
     rl_vllm_gpu_mem_util: float = 0.25  # 训练进程里 vLLM 的显存占比
-    rl_eval_gpu_mem_util: float = 0.9   # 评测端点（vllm serve）的显存占比
+    rl_eval_gpu_mem_util: float = 0.9   # 评测端点（vllm serve）的显存占比上限（起服务前按空闲显存收缩）
     rl_port: int = 8000             # 评测端点的端口
     rl_grpo_overrides: dict = field(default_factory=dict)  # 透传给 GRPOConfig
 

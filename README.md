@@ -87,9 +87,10 @@ python main.py --dataset gsm8k --gepa-split --evo-mode gepa --rl-mode rl_only --
 注意事项：
 
 - RL 模式下评测端点（`vllm serve`）由程序自己起停，运行期间不要在
-  同一张 GPU 上另起其他 vLLM；评测服务器若因显存不足起不来，先看
-  日志里的 `[RL] GPU memory after training: ...` 一行确认训练显存
-  已释放，再调低 `--rl-eval-gpu-mem-util`（默认 0.9）。
+  同一张 GPU 上另起其他 vLLM。评测服务默认最多占 90% 显存，起服务之前
+  会按当时的空闲显存自动收缩（日志里 `[RL] GPU memory before evaluation: ...`
+  一行），所以同一张卡上还有别的进程占着显存也能起来；
+  `--rl-eval-gpu-mem-util` 设的是上限。
 - 评测端点只经 `127.0.0.1` 访问，不读环境变量里的 HTTP 代理
   （`http_proxy` / `all_proxy`）。`.env` 里其他端点走不走代理仍由环境变量
   决定，和以前一样。

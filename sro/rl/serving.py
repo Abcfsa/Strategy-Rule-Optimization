@@ -12,6 +12,7 @@ _OpenAIClient 仅在 TYPE_CHECKING 与 make_client 函数体内导入。
 """
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -41,8 +42,9 @@ class ServeSpec:
 
     model_path: str
     port: int
-    # vLLM 自管的显存占比：训练进程释放显存之后，评测服务器能拿到的
-    # 份额（vLLM 默认 0.9；训练后起不来服务器时调小 RL_EVAL_GPU_MEM_UTIL）
+    # vLLM 自管的显存占比（vLLM 默认 0.9）。vLLM 启动时就要求空闲显存不少于
+    # "占比 × 总显存"，所以 pipeline 在起服务前按当时的空闲显存收缩这个值
+    # （fit_gpu_memory_utilization）；RL_EVAL_GPU_MEM_UTIL 设的是上限
     gpu_memory_utilization: float = 0.9
     adapter_dir: Optional[str] = None
     lora_rank: int = 16
@@ -50,6 +52,35 @@ class ServeSpec:
 
 class EndpointStartupError(RuntimeError):
     """vLLM 服务启动失败（进程提前退出、健康检查超时或端点身份不对）。"""
+
+
+# 评测服务启动前给本进程和同一张卡上别的进程留的余量（占总显存的比例）
+EVAL_MEM_HEADROOM = 0.03
+
+
+def gpu_free_memory() -> tuple:
+    """当前设备的 (空闲字节数, 总字节数)；没有 torch 或 CUDA 时返回 (None, None)。"""
+    try:
+        import torch  # 函数体内导入：本模块不硬依赖 torch
+        return torch.cuda.mem_get_info()
+    except Exception:
+        return None, None
+
+
+def fit_gpu_memory_utilization(requested: float, free: Optional[int],
+                               total: Optional[int]) -> float:
+    """评测服务实际向 vLLM 要的显存占比：min(配置值, 空闲占比 - 余量)。纯函数。
+
+    vLLM 在启动一开始就检查"空闲显存 >= 占比 × 总显存"，不够直接退出
+    （0.32.0 的 request_memory）。同一张卡上还有别的进程、或训练进程自己
+    没放干净时，默认的 0.9 会要得比空闲的还多：真机上是 70.89 GiB 空闲 /
+    79.14 GiB，0.9 要 71.23 GiB。结果向下取到两位小数；读不到显存信息时
+    用配置值。
+    """
+    if free is None or not total or total <= 0:
+        return requested
+    fitted = min(requested, free / total - EVAL_MEM_HEADROOM)
+    return max(math.floor(fitted * 100) / 100, 0.01)
 
 
 def build_serve_command(spec: ServeSpec,

@@ -642,10 +642,10 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                         help="port for the evaluation vllm serve endpoint "
                              "(default from .env: RL_PORT)")
     parser.add_argument("--rl-eval-gpu-mem-util", type=float, default=None,
-                        help="GPU memory fraction for the evaluation vllm serve "
-                             "endpoint; lower it only if the server cannot start "
-                             "after training (default from .env: "
-                             "RL_EVAL_GPU_MEM_UTIL)")
+                        help="Upper bound on the GPU memory fraction for the "
+                             "evaluation vllm serve endpoint; it is lowered to "
+                             "what is free on the GPU when the server starts "
+                             "(default from .env: RL_EVAL_GPU_MEM_UTIL)")
     parser.add_argument("--rl-vllm", dest="rl_use_vllm",
                         action="store_true", default=None,
                         help="train with vLLM sampling; the positive counterpart "

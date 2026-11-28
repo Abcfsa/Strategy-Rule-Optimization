@@ -26,7 +26,8 @@ from sro import Strategy
 from sro.engine import _default_prompt
 
 from .phase import RLPhaseResult, run_rl_phase
-from .serving import BASE_MODEL_NAME, LORA_MODEL_NAME, ServeSpec, VllmEndpoint
+from .serving import (BASE_MODEL_NAME, LORA_MODEL_NAME, ServeSpec, VllmEndpoint,
+                      fit_gpu_memory_utilization, gpu_free_memory)
 
 if TYPE_CHECKING:  # 仅注解用，运行时不导入
     from sro.config import Config
@@ -111,11 +112,19 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
     phase = phase_fn(engine, train, cfg, dataset=dataset, seed=seed, run_dir=run_dir)
 
     # 3. 单端点：同一份基座权重挂 LoRA 适配器，两个名字对外服务。
-    #    显存占比单独可调：训练进程释放显存后服务器能拿到的份额
-    #    （RL_EVAL_GPU_MEM_UTIL，起不来服务器时调小）
+    #    显存占比是上限（RL_EVAL_GPU_MEM_UTIL）：vLLM 启动时就要求"空闲显存
+    #    >= 占比 × 总显存"，同一张卡上还有别的进程（或本进程没放干净的显存）
+    #    时按当时的空闲显存收缩，否则训练跑完了服务器才起不来
+    free_bytes, total_bytes = gpu_free_memory()
+    utilization = fit_gpu_memory_utilization(cfg.rl_eval_gpu_mem_util, free_bytes, total_bytes)
+    if utilization != cfg.rl_eval_gpu_mem_util:
+        print(f"[RL] GPU memory before evaluation: {free_bytes / (1 << 30):.2f} GiB free of "
+              f"{total_bytes / (1 << 30):.2f} GiB; vllm serve asks for "
+              f"{utilization:g} of it instead of {cfg.rl_eval_gpu_mem_util:g} "
+              f"(--rl-eval-gpu-mem-util)")
     spec = ServeSpec(model_path=cfg.rl_model_path, port=cfg.rl_port,
                      adapter_dir=phase.adapter_dir, lora_rank=cfg.rl_lora_rank,
-                     gpu_memory_utilization=cfg.rl_eval_gpu_mem_util)
+                     gpu_memory_utilization=utilization)
     samples: dict[str, int] = {"sro": 0}    # rl_only 没有 SRO 阶段
     initial_baseline: Optional[list[dict]] = None
     standard: Optional[list[dict]] = None
