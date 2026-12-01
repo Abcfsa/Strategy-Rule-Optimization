@@ -32,7 +32,9 @@ def get_engine(model_path: str, *, gpu_memory_utilization: float,
     vllm 未安装时抛带安装指引的 RuntimeError（不静默回退占位——
     用户显式要求进程内加载，装不上应当立刻报错）。
     """
-    key = (model_path, quantization)
+    from .model_path import canonical_model_key, resolve_model_path
+    model_path = resolve_model_path(model_path)
+    key = (canonical_model_key(model_path), quantization)
     if key in _ENGINES:
         return _ENGINES[key]
     try:
@@ -101,19 +103,23 @@ class VllmInProcessClient:
 def get_client(model_path: str, *, gpu_memory_utilization: float,
                max_model_len: Optional[int],
                quantization: str = "") -> VllmInProcessClient:
-    """按路径取客户端；同路径复用同一客户端（也就复用同一引擎）。
+    """按路径取客户端；同一份权重复用同一客户端（也就复用同一引擎）。
 
+    路径先归一化（canonical_model_key：表层缓存目录→快照目录→realpath），
+    task 写表层目录、reflection 写快照目录也认出是同一份权重。
     缓存 key 含量化方式：同一路径不同量化视为不同引擎（先 bf16 后
     4-bit 的对照实验不会错拿缓存）。
     """
-    key = (model_path, quantization)
+    from .model_path import canonical_model_key, resolve_model_path
+    key = (canonical_model_key(model_path), quantization)
     if key not in _CLIENTS:
+        resolved = resolve_model_path(model_path)
         _CLIENTS[key] = VllmInProcessClient(
-            get_engine(model_path,
+            get_engine(resolved,
                        gpu_memory_utilization=gpu_memory_utilization,
                        max_model_len=max_model_len,
                        quantization=quantization),
-            model_path)
+            resolved)
     return _CLIENTS[key]
 
 

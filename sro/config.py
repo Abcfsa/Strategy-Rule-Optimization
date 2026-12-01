@@ -358,6 +358,10 @@ class Config:
                 "RL_MODEL_PATH: must be a local weight directory or HF id; "
                 "the RL mode switches thinking off through the Qwen3 chat "
                 "template and only supports Qwen models")
+        # HF 缓存表层目录（models--org--name）解析到快照目录：加载器
+        # 要求目录里直接有 config.json，表层目录没有（见 sro/model_path）
+        from .model_path import resolve_model_path
+        self.rl_model_path = resolve_model_path(self.rl_model_path)
         path = self.rl_model_path.lower()
         if "qwen" not in path and "qwq" not in path:
             raise ValueError(
