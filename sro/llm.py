@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -855,6 +856,13 @@ class TaskLM:
         raw = self._call_llm(messages[0]["content"], messages[1]["content"])
         answer, correct = self.judge_output(raw, gold_answer, answer_type,
                                             sample_dataset)
+        # HotpotQA 双口径（审计 §6）：主判决是官方 EM；包含匹配另记，
+        # 供 summary 的 hotpotqa_match_modes 块汇总，不影响 correct。
+        # 判分器身份判定：单数据集与混合（按标签分派）都覆盖。
+        from .grading import evaluate_hotpotqa, hotpotqa_containment_match
+        if self.resolve_judger(sample_dataset) is evaluate_hotpotqa:
+            ctx["containment_correct"] = bool(
+                hotpotqa_containment_match(answer, gold_answer or ""))
         return Trace(problem=problem, trajectory=raw,
                      result=Result(answer=answer, correct=correct), context=ctx)
 
@@ -872,6 +880,84 @@ class TaskLM:
         return "\n\n".join(parts)
 
     # ---- 答案抽取 + 判分 ----
+    #
+    # 26.12.1 判分审计（26.12.1-reps/report_grading_audit.md §3/§5/§8）后的
+    # 抽取规则。与旧版的差别：
+    #   - 规则 3 的空白匹配不跨行（"Final answer:" 标题行不再把下一行的
+    #     "Answer: 3450" 整行捕获进来）；
+    #   - 标题行（"### Final Answer:" 等，冒号后无内容）取下一个非空行；
+    #   - 占位符回显同时认 <integer> / <final answer> / <answer> /
+    #     <number> / <short answer>（格式指令实际写的是 "### <integer>"）；
+    #   - 规则 6 兜底加截断守卫：没有任何终答标记、末行不像独立答案行
+    #     （截断的思考）时不再取"全文最后一个数字"。
+    #
+    # 标题行识别：整行只有标记词 + 冒号（可带 markdown 装饰），冒号后无值。
+    _ANSWER_HEADING = re.compile(
+        r"^\s*[#>*\s]*"
+        r"(?:the\s+)?(?:final\s+answer|answer|最终答案|答案)"
+        r"[\s*]*[:：][*\s]*$",
+        re.IGNORECASE,
+    )
+    # 思考口吻的续句开头（截断守卫用）：这些词起头的末行不是终答
+    _THINKING_RESUME = re.compile(
+        r"^\s*(?:but|wait|however|actually|hmm|hold on|let me|so\b|now\b|"
+        r"alternatively|maybe|perhaps|check|verify|recheck|on second thought)",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _rule3_candidates(raw: str, clean) -> list[tuple[int, str]]:
+        """规则 3：Answer: / answer is / 最终答案 标记。
+
+        每行独立匹配、不跨行（审计 §3.1：旧版 "Final answer:" 标题行的
+        \\s* 跨过换行，把下一行 "Answer: 3450" 整行捕获进来）。同一行里
+        "Answer:" 优先于 "final answer" 标题（标题在前、真标记在后）。
+        冒号后无值的标题行 → 取下一个非空行。返回 (行首偏移, 值) 列表，
+        由调用方取最后一个。
+        """
+        import re
+        marker = re.compile(
+            r"(?:answer[ \t]*[:：]|the answer is|answer is|最终答案|答案(?:是为|是|:))"
+            r"[ \t]*[:：]?[ \t]*([^\n]*)",
+            re.IGNORECASE,
+        )
+        heading = re.compile(
+            r"(?:final answer|the answer is|answer is|answer|最终答案|答案)"
+            r"[ \t]*[:：][ \t]*$",
+            re.IGNORECASE,
+        )
+        # 截断守卫：数字后句号还续着句子（"3450. But wait, maybe I
+        # should" / "82? But I need to check"）→ 被截断的思考，不是终答，
+        # 整条捕获丢弃。句号收尾（后面没内容）正常收。
+        def _truncated(val: str) -> bool:
+            return bool(re.search(r"\d[.。?？]\s+\S", val))
+
+        out: list[tuple[int, str]] = []
+        offset = 0
+        lines = raw.split("\n")
+        for i, line in enumerate(lines):
+            m = None
+            for m in marker.finditer(line):
+                pass
+            if m and m.group(1).strip():
+                val = clean(m.group(1).strip())
+                if val and not _truncated(val):
+                    out.append((offset + m.start(), val))
+            elif heading.search(line.strip().strip("#>* ")):
+                # 标题行：冒号后无值，真答案在后面的非空行
+                for follow in lines[i + 1:]:
+                    ls = follow.strip()
+                    if not ls or TaskLM._ANSWER_HEADING.match(ls):
+                        continue
+                    if ls.startswith("#") and not re.match(r"#{3,4}\s*-?\d", ls):
+                        continue
+                    val = clean(ls)
+                    if val and not _truncated(val):
+                        out.append((offset, val))
+                    break
+            offset += len(line) + 1
+        return out
+
     @staticmethod
     def extract_answer(raw: str) -> str:
         """从 LLM 原始输出抽取最终答案。
@@ -881,26 +967,36 @@ class TaskLM:
         标记之间按"谁更靠近文末谁赢"（last-marker-wins），避免抓到 CoT
         中段的数字：
 
+          0. 占位符回显：'### <integer>' 等被原样照抄，真答案在下一行
           1. \\boxed{...}        —— LaTeX 标准答案包装
           2. ### <数字>          —— GEPA/AIME 终答标记（#### N 亦兼容）
-          3. "The answer is X" / "Answer: X" / "最终答案: X"
+          3. "Answer: X" / "The answer is X" / "最终答案: X"（不跨行）
+             标题行（冒号后无值）取下一个非空行
           4. <answer>X</answer> 标签
           5. $X$ / \\$X$ / **X** 行内包装里的数字
-          6. 文本中最后一个数字（兜底）
-        规则 1-5 按出现位置竞争；都找不到则走 6；再找不到返回去掉首尾
+          6. 末行像独立答案行时取该行的数字（兜底；截断思考不走）
+        规则 0-5 按出现位置竞争；都找不到则走 6；再找不到返回去掉首尾
         空白的原文。
-
-        另有一条高优先规则（"规则 0"）：占位符回显——模型把格式指令里
-        的 '### <final answer>' 当标题原样照抄、真答案写在下一行
-        （qwen 系模型实测形态）。该标记出现即视为终答，取其后首个非空行。
         """
         import re
         candidates: list[tuple[int, str]] = []   # (标记起始位置, 抽取值)
 
-        # 0) 占位符回显："### <final answer>" 原样照抄、真答案在其后
-        #    （同行，或下一非空行——跳过 markdown 标题行）。取最后一个。
+        def _clean_capture(val: str) -> str:
+            # 剥 markdown 引用/加粗装饰（"> 4"）；纯标点捕获拒收
+            val = val.lstrip(">#* \t").strip()
+            # 捕获值以句号收尾且句号前是数字 → 去掉句号（"42." → "42"，
+            # 与旧版 [^\n] 捕获的 [.。]?\s*$ 行为一致）。句子中间的
+            # 句号不动（"John has 3450 animals." 的句号在词后）。
+            val = re.sub(r'(?<=\d)[.。]\s*$', '', val)
+            return val if val and re.search(r"[0-9A-Za-z]", val) else ""
+
+        # 0) 占位符回显：格式指令里的 '### <integer>' / '<final answer>' /
+        #    '<answer>' / '<number>' / '<short answer>' 被当标题原样照抄、
+        #    真答案在其后（同行，或下一非空行——跳过 markdown 标题行）。
         m = None
-        for m in re.finditer(r"#{1,4}\s*<final answer>", raw, re.IGNORECASE):
+        for m in re.finditer(
+                r"#{1,4}\s*<(?:final answer|integer|answer|number|short answer)>",
+                raw, re.IGNORECASE):
             pass
         if m:
             rest = raw[m.end():]
@@ -914,9 +1010,8 @@ class TaskLM:
                     if ls and not ls.startswith("#"):
                         val = ls
                         break
-            # 剥 markdown 引用/加粗装饰（"> 72"）；空值/纯标点不记
-            val = val.lstrip(">#* \t")
-            if val and re.search(r"[0-9A-Za-z]", val):
+            val = _clean_capture(val)
+            if val:
                 candidates.append((m.end(), val))
 
         # 1) \boxed{...}（取最后一个；花括号配对，支持嵌套）
@@ -938,30 +1033,26 @@ class TaskLM:
                 if not closed:
                     candidates.append((last, raw[start + 1:].strip()))
 
-        # 2) ### <数字> 终答标记（GEPA/AIME 格式；取最后一个。
-        #    要求 # 后紧跟数字，markdown 标题 "### Solution" 不会误中）
+        # 2) ### <终答> 标记（GEPA/AIME 格式；取最后一个）。
+        #    # 后是数字 → 取该数字；# 后是算式（"### 1 + 11 + 37 = 49"，
+        #    审计 §5.2）→ 取整行交给比较层的等式右值。markdown 标题
+        #    "### Solution" 不会误中（要求数字或含 = 的算式开头）。
         m = None
         for m in re.finditer(r"#{3,4}\s*(-?\d[\d,]*(?:\.\d+)?)", raw):
             pass
-        if m:
-            candidates.append((m.start(), m.group(1)))
-
-        # 3) "The answer is X" / "Answer: X" / "最终答案: X"（取最后一个）
-        m = None
-        for m in re.finditer(
-            r"(?:final answer|the answer is|answer is|answer\s*[:：]|最终答案|答案(?:是为|是|:))"
-            r"\s*[:：]?\s*(.+?)(?:[.。]?\s*$|\n)",
-            raw, re.IGNORECASE,
-        ):
+        m2 = None
+        for m2 in re.finditer(r"#{3,4}\s*(-?\d[^\n]*=[^\n]+)", raw):
             pass
-        if m and m.group(1).strip():
-            val = m.group(1).strip()
-            # 剥 markdown 引用/加粗装饰（"> 4" 会让 re.match 类 judger
-            # 假阴性），再拒收纯标点捕获（'>' / '**'——last-marker-wins
-            # 会让它们压过规则 2/0 的真答案）
-            val = val.lstrip(">#* \t")
-            if val and re.search(r"[0-9A-Za-z]", val):
-                candidates.append((m.start(), val))
+        # 同一个 ### 标记同时命中两条时算式优先（数字正则只取到算式
+        # 的第一个数）；不同标记之间仍按位置 last-wins
+        if m and (m2 is None or m.start() > m2.start()):
+            candidates.append((m.start(), m.group(1)))
+        if m2:
+            candidates.append((m2.start(), m2.group(1).strip()))
+
+        # 3) "Answer: X" / "The answer is X" / "最终答案: X"：逐行、
+        #    不跨行、同行 Answer: 优先（见 _rule3_candidates），取最后一个。
+        candidates.extend(TaskLM._rule3_candidates(raw, _clean_capture))
 
         # 4) <answer>X</answer> 标签（取最后一个）
         m = None
@@ -970,24 +1061,45 @@ class TaskLM:
         if m and m.group(1).strip():
             candidates.append((m.start(), m.group(1).strip()))
 
-        # 5) $X$ / \$X$ / **X** 行内包装的数字（取最后一个）
+        # 5) $X$ / \$X$ / **X** 行内包装的数字（取最后一个）。
+        #    货币不算包装："**$3450**" 是句子里的加粗钱数，不是终答
+        #    标记——跳过，让规则 3 的整句捕获赢（审计 §3.1）。
         m = None
-        for m in re.finditer(r"\$\\?([-\d,.]+)\$|\*\*([-\d,.]+)\*\*", raw):
-            pass
+        for mm in re.finditer(r"\$\\?([-\d,.]+)\$|\*\*(\$?[-\d,.]+)\*\*", raw):
+            if mm.group(2) and mm.group(2).startswith("$"):
+                continue
+            m = mm
         if m:
             val = next(g for g in m.groups() if g)
             candidates.append((m.start(), val))
 
-        # 规则 1-5 按位置竞争：越靠近文末越可能是终答
+        # 规则 0-5 按位置竞争：越靠近文末越可能是终答
         if candidates:
             _, val = max(candidates, key=lambda c: c[0])
             if val:
                 return val
 
-        # 6) 文本中最后一个数字（含逗号千分位/小数/分数）
-        nums = re.findall(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?(?:/\d+)?", raw)
-        if nums:
-            return nums[-1].replace(" ", "")
+        # 6) 兜底：只在【末行像独立答案行】时取该行唯一的数字。
+        #    审计 §3.2/§5.2 的假阳性都来自旧版"全文最后一个数字"——
+        #    截断的思考（"…the answer is 3450. But wait, maybe I should"）
+        #    里撞上的数被当成终答。现在没有任何终答标记时：
+        #      - 末行就是一个数（可带 $ % 句号）→ 取它；
+        #      - 末行是 ≤8 个词的短句且恰含一个数字、不以思考口吻续句
+        #        → 取那个数字；
+        #      - 其余（长段思考、多数字、续句）→ 返回原文，judger 判错。
+        from .grading import _NUM_RE
+        lines = [ln.strip() for ln in raw.strip().split("\n") if ln.strip()]
+        last_line = lines[-1] if lines else ""
+        if re.fullmatch(r"[-$]?[\d,]+(?:\.\d+)?(?:/\d+)?[$%.]?", last_line):
+            return last_line.strip("$%.")
+        if (len(last_line.split()) <= 8
+                and not TaskLM._THINKING_RESUME.match(last_line)
+                and not re.search(r"\d[.。?？]\s+\S", last_line)
+                and not re.search(r"(?:,|and|or|but|so|because|since|which|the|a|an|of|to|is|are)\s*$",
+                                  last_line, re.IGNORECASE)):
+            nums = _NUM_RE.findall(last_line)
+            if len(nums) == 1:
+                return nums[0].replace(" ", "")
         return raw.strip()
 
     @staticmethod
@@ -1076,7 +1188,12 @@ class TaskLM:
                 return answer, bool(judger(answer, gold_answer))
             except ImportError:
                 raise
-            except Exception:
+            except Exception as e:
+                # 审计 §8：judger 抛异常不再静默判错——打日志留痕，
+                # 判决仍保守为 False（不中断评测）
+                print(f"[WARN] judger raised {type(e).__name__}: {e}; "
+                      f"answer={answer[:60]!r} gold={str(gold_answer)[:60]!r} "
+                      f"-> judged False")
                 return answer, False
         return answer, self.is_correct(answer, gold_answer, answer_type)
 

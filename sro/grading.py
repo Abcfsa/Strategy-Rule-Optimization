@@ -4,9 +4,13 @@
 不触发 openai_api_test 顶层对 openai 库的 import。
 
 - math    : extract_boxed + LaTeX 归一化 + AST 数值求值
-- gsm8k   : 数字清理（整数/小数/分数）
-- aime    : 0-999 整数清理
-- hotpotqa: SQuAD 风格文本归一化 + 词边界匹配
+- gsm8k   : 终答行内取数（整数/小数/分数），见 _answer_line_number
+- aime    : 0-999 整数，同一取数函数；取不到数即判错（不再取串里第一个整数）
+- hotpotqa: 官方严格 EM（规范化相等）；包含匹配另存 hotpotqa_containment_match
+            供 summary 双口径记录（26.12.1 判分审计 §6：两种口径不能混用）
+
+判分修复依据：26.12.1-reps/report_grading_audit.md（GSM8K 前缀假阴性、
+AIME 截断假阳性、MATH 等价形式漏判）。构造样例回归测试在 tests/test_grading.py。
 - ifbench / livebench: 可验证指令跟随（移植自 IFBench 官方 strict 判分，
                        对完整回答逐约束 check_following，全过才算对）
 - pupa    : 隐私脱敏（PII 单元泄漏检查 + 输出有效性）
@@ -58,22 +62,71 @@ def extract_boxed(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+# 判分器版本：写进 summary.json 的 grading 块，运行产物能对上判决口径
+GRADING_VERSION = "2026-12-01-audit-fix"
+
+
 def _math_normalize_answer(answer: str) -> str:
-    """标准化 MATH 答案以便比较（保留结构，仅统一格式）。"""
+    """标准化 MATH 答案以便比较（保留结构，仅统一格式）。
+
+    26.12.1 审计 §4 补充的归一化（两侧同样处理，等价形式才认得出）：
+      - `^\\circ` / `°`（度数）、`\\%` / `%`（百分号）删除；
+      - `,\\!`、`{,}` 及数字间千分位逗号删除；
+      - `x =`、`x \\in` 这类"变量 = / ∈"前缀剥掉；
+      - `(a, b) = (0, 0)` 这类坐标等式取右值。
+    `\\text{...}` 展开后残留的单位词（cm、hours 等）在求值层剥（见
+    _simplify_latex_for_eval），不在这里删——`\\text{(C)}` 展开成 (C)
+    还要靠它和选项字母 C 比。
+    """
     a = answer.strip().strip('$')
     a = re.sub(r'\\[,;:! ]', '', a)
     a = re.sub(r'\\(left|right)', '', a)
     a = re.sub(r'\\[dt]frac', r'\\frac', a)
     a = re.sub(r'\\text\{([^{}]*)\}', r'\1', a)
-    a = re.sub(r'\\(?:mathrm|operatorname)\{([^{}]*)\}', r'\1', a)
+    a = re.sub(r'\\(?:mathrm|operatorname|textbf|textit|mathbf)\{([^{}]*)\}', r'\1', a)
+    # 千分位：,\!（LaTeX 细空格逗号）与 {,}，以及数字间的裸逗号
+    a = a.replace(',\\!', '').replace('{,}', '')
+    a = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', a)
+    # 千分位裸逗号只动纯数字串："[-2,7]" 是区间不能拆，"1,000" 是千分位
+    if re.fullmatch(r'-?\d[\d,]*(?:\.\d+)?', a.strip()):
+        a = a.replace(',', '')
+    # 度数删除；百分号这里只剥掉（字符串比较用），数值换算在
+    # _try_numeric_eval 里做（"75\%" = 0.75，审计 §4.2）
+    a = re.sub(r'\^\s*(?:\\circ|\{\\circ\}|o\b)', '', a)
+    a = a.replace('°', '').replace('\\%', '').rstrip('%')
+    # "x =" / "x \in" / "(a, b) =" 前缀（左侧是短变量或坐标组才剥，
+    # 不动 "1 + 1 = 2" 这类等式——那由 _answer_line_number / 求值层处理）
+    a = re.sub(r'^\s*(?:\([a-z](?:\s*,\s*[a-z])*\)|[a-z](?:_\{?\w+\}?)?)\s*(?:=|\\in)\s*', '', a)
     a = re.sub(r'\s+', ' ', a)
     return a.lower().strip()
 
 
+# 常见单位词（\text{ cm} 展开后残留；只剥"数字后紧跟的单位"，不动变量）
+_UNIT_WORDS = (
+    'cm', 'mm', 'km', 'm', 'ft', 'in', 'inches', 'inch', 'feet', 'foot',
+    'miles', 'mile', 'meters', 'meter', 'seconds', 'second', 'sec', 's',
+    'minutes', 'minute', 'min', 'hours', 'hour', 'hr', 'h', 'days', 'day',
+    'degrees', 'degree', 'units', 'unit', 'square', 'cubic', 'dollars',
+    'dollar', 'cents', 'cent', 'ways', 'people', 'students', 'apples',
+)
+_UNIT_RE = re.compile(r'(?<=\d)(?:' + '|'.join(_UNIT_WORDS) + r')\b')
+
+
 def _simplify_latex_for_eval(s: str) -> str:
-    """把常见 LaTeX 答案形式转成可计算的纯文本。"""
+    """把常见 LaTeX 答案形式转成可计算的纯文本。
+
+    26.12.1 审计 §4 的修复：
+      - `\\cdot`、`\\times` 换成乘号而不是随命令一起删掉
+        （"2\\cdot10^{3}" 曾被删成 "210**3"）；
+      - 带分数 `2\\frac{1}{2}` 按 2+1/2 求值（曾按 2*1/2 求成 1，
+        gold 2½ 时预测答 1 也判对）；
+      - 数字后紧跟的单位词剥掉（"5 cm" → 5）。
+    """
     s = _math_normalize_answer(s)
     s = s.replace(' ', '')
+    s = s.replace('\\cdot', '*').replace('\\times', '*')
+    # 带分数：整数紧跟 \frac{a}{b} → (整数+a/b)。须在 frac 展开之前做。
+    s = re.sub(r'(\d+)\\frac\{([^{}]+)\}\{([^{}]+)\}', r'(\1+(\2)/(\3))', s)
     frac_pat = r'\\frac\{([^{}]+)\}\{([^{}]+)\}'
     sqrt_pat = r'\\sqrt\{([^{}]+)\}'
     for _ in range(10):
@@ -86,6 +139,7 @@ def _simplify_latex_for_eval(s: str) -> str:
     s = s.replace('\\pi', 'pi')
     s = s.replace('{', '').replace('}', '')
     s = re.sub(r'\\[a-zA-Z]+', '', s)
+    s = _UNIT_RE.sub('', s)
     s = re.sub(r'(\d)([a-z(])', r'\1*\2', s)
     s = s.replace('^', '**')
     s = re.sub(r'(?<![\d.])0+(?=\d)', '', s)
@@ -153,11 +207,126 @@ def evaluate_math(prediction: str, ground_truth: str) -> bool:
     if _tight(pred_norm) == _tight(gt_norm):
         return True
 
+    # 时刻 HH:MM（审计 §4.3 MATH run 的 "05:00" 对 "5:00"）：
+    # 时、分各自数值相等即同一时刻
+    tp = re.fullmatch(r'(\d{1,2}):(\d{2})', pred_norm)
+    tg = re.fullmatch(r'(\d{1,2}):(\d{2})', gt_norm)
+    if tp and tg and int(tp.group(1)) == int(tg.group(1)) \
+            and int(tp.group(2)) == int(tg.group(2)):
+        return True
+
+    # 选项字母：至少一侧带括号 "(C)"（\text{(C)} 展开后的形态）才认选项，
+    # 另一侧可以是裸字母 C。两个裸字母不走这里——"e" 是自然常数，
+    # 不能当选项 E；真相等的话前面的字符串比较已经判对。
+    paren_p = re.fullmatch(r'\(([a-e])\)', pred_norm)
+    paren_g = re.fullmatch(r'\(([a-e])\)', gt_norm)
+    bare_p = re.fullmatch(r'([a-e])', pred_norm)
+    bare_g = re.fullmatch(r'([a-e])', gt_norm)
+    if paren_p and (paren_g or bare_g):
+        other = (paren_g or bare_g).group(1)
+        if other == paren_p.group(1):
+            return True
+    if paren_g and bare_p and paren_g.group(1) == bare_p.group(1):
+        return True
+
     pn = _try_numeric_eval(prediction)
     gn = _try_numeric_eval(ground_truth)
     if pn is not None and gn is not None:
-        return abs(pn - gn) < 1e-6
+        # 相对容差 1e-9（审计 §4.2）：旧版绝对 1e-6 让 22/7 的 6 位小数
+        # 近似 3.142857（差 1.4e-7）混过去；1e-9 相对容差拦下它，
+        # 同时放过 sqrt/分数求值的浮点噪声（~1e-15 量级）。
+        if abs(pn - gn) <= 1e-9 * max(abs(pn), abs(gn), 1.0):
+            return True
+        # 预测带百分号：按语义换算再比（"75\%" = 0.75 = 3/4）。
+        # gold 侧不换算——"50" 对 "50\%" 按审计表判对（gold 是裸数）。
+        if re.search(r'\d\s*\\?%', prediction):
+            pn_pct = _try_numeric_eval(re.sub(r'(\d+(?:\.\d+)?)\s*\\?%', r'(\1/100)', prediction))
+            if pn_pct is not None and abs(pn_pct - gn) <= 1e-9 * max(abs(pn_pct), abs(gn), 1.0):
+                return True
+        return False
+
+    # 终答写成算式（"121 + 909 = 1030"，审计 §4.4）：取等式右值再比一次。
+    # 只认两侧都能求值的情形，不做递归展开。
+    for cand, other in ((prediction, ground_truth), (ground_truth, prediction)):
+        if '=' in cand:
+            rhs = cand.rsplit('=', 1)[1].strip()
+            rn, on = _try_numeric_eval(rhs), _try_numeric_eval(other)
+            if rn is not None and on is not None and abs(rn - on) < 1e-6:
+                return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# 终答行内取数（GSM8K / AIME 共用；26.12.1 审计 §3、§5）
+# ---------------------------------------------------------------------------
+
+# 数字 token：千分位整数 / 小数 / 分数（a/b）。
+_NUM_TOKEN = r'-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?'
+# 边界：前面不能是字母/数字/下划线（"v2" 的 2 不取）；后面不能紧跟
+# 字母数字或"逗号+数字"（千分位中途）。"3.14" 的小数点由 token 吃掉；
+# "3450." 句号收尾可取。句号后面还续着句子的（截断思考）由
+# _answer_line_number 的词数上限和抽取层的截断守卫拦，不在这里猜。
+_NUM_RE = re.compile(r'(?<!\w)(' + _NUM_TOKEN + r')(?!\w|,\d)')
+
+
+def _strip_answer_decorations(s: str) -> str:
+    """剥掉终答串外面常见的包装，不动句子内部。
+
+    $、\\boxed{}、[]、引号、markdown 加粗/引用、`(3450)` 的圆括号、
+    `approximately / about / around / roughly` 前缀、结尾句号。
+    """
+    s = s.strip().strip('$').strip()
+    boxed = re.search(r'\\boxed\{([^{}]*)\}', s)
+    if boxed:
+        s = boxed.group(1).strip()
+    s = s.strip("[]'\"").strip()
+    s = s.replace('**', '').lstrip('># \t').strip()
+    s = re.sub(r'^(?:approximately|approx\.?|about|around|roughly)\s+', '', s,
+               flags=re.IGNORECASE)
+    s = s.strip()
+    if re.fullmatch(r'\([^()]*\)', s):        # "(3450)"
+        s = s[1:-1].strip()
+    s = re.sub(r'[.。]\s*$', '', s).strip()   # 结尾句号（不动小数点）
+    s = s.rstrip('%').strip()
+    return s
+
+
+def _answer_line_number(s: str) -> str | None:
+    """从终答串里取出答案数字；取不到返回 None（调用方判错）。
+
+    按可信度依次尝试（审计 §8"比较层在终答行内取数"）：
+      1. 整串就是一个数（剥包装后）；
+      2. 等式右值（"### 1 + 11 + 37 = 49" 取 49）；
+      3. 串首数字（"3450 dollars"）；
+      4. 短句（≤12 个词）里恰好一个数字（"Darla pays a total of $3450."）。
+    多个数字的长句不取——那多半是截断的思考，不是终答。
+    """
+    s = _strip_answer_decorations(s)
+    if not s:
+        return None
+    # 截断守卫（对所有路径生效）：数字后句号/问号还续着句子
+    # （"49. But wait, let me recheck" / "82? But I need to check"）
+    # → 被截断的思考，不是终答（审计 §3.2/§5.2）。
+    if re.search(r'\d[.。?？]\s+\S', s):
+        return None
+    # 数字后紧跟"连字符+词"（"60-degree angles"）的是单位/编号描述，
+    # 不是答案数。负数（"-5"）不受影响：连字符在数字前。
+    if re.search(r'\d-[A-Za-z]', s):
+        return None
+    if re.fullmatch(_NUM_TOKEN, s):
+        return s.replace(' ', '')
+    if '=' in s:
+        rhs = _strip_answer_decorations(s.rsplit('=', 1)[1])
+        if re.fullmatch(_NUM_TOKEN, rhs):
+            return rhs.replace(' ', '')
+    m = re.match(r'(' + _NUM_TOKEN + r')(?!\w|,\d)', s)
+    if m:
+        return m.group(1).replace(' ', '')
+    if len(s.split()) <= 12:
+        nums = _NUM_RE.findall(s)
+        if len(nums) == 1:
+            return nums[0].replace(' ', '')
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -166,17 +335,14 @@ def evaluate_math(prediction: str, ground_truth: str) -> bool:
 
 
 def _clean_gsm8k_answer(s: str) -> str:
-    """清理 GSM8K 答案：去除 $、%、\\boxed{} 等包装，提取数字部分。"""
-    s = s.strip().strip('$').strip()
-    boxed = re.search(r'\\boxed\{([^{}]*)\}', s)
-    if boxed:
-        s = boxed.group(1).strip()
-    s = s.strip("[]'\"").strip()
-    s = s.rstrip('%').strip()
-    m = re.match(r'-?\d[\d,]*(?:\.\d+)?(?:\s*/\s*-?\d[\d,]*(?:\.\d+)?)?', s)
-    if m:
-        return m.group(0).replace(' ', '')
-    return s
+    """清理 GSM8K 答案：终答行内取数（见 _answer_line_number）。
+
+    取不到数时返回剥包装后的原串（保持字符串相等的路径，如空 gold）。
+    """
+    num = _answer_line_number(s)
+    if num is not None:
+        return num
+    return _strip_answer_decorations(s)
 
 
 def evaluate_gsm8k(prediction: str, ground_truth: str) -> bool:
@@ -212,25 +378,31 @@ def evaluate_gsm8k(prediction: str, ground_truth: str) -> bool:
 
 
 def _clean_aime_answer(s: str) -> str:
-    """清理 AIME 答案：去除 $、\\boxed{}、逗号等包装，返回纯数字串。
+    """清理 AIME 答案：终答行内取数（_answer_line_number），返回纯数字串。
 
-    用 re.search 而非 re.match，确保 ### 前缀（GEPA 答案格式）下的数字
-    也能被抽到——re.match 只从串首匹配，遇到 '### 468' 会失败。
+    26.12.1 审计 §5：不再 re.search 取串里第一个整数——那会把截断的
+    思考（"60-degree angles…82? But I need to check"）里撞上的数判对。
+    `Answer: 49`、`### 1+11+37 = 49`、`**49**` 这类写法由取数函数接住；
+    取不到数返回剥包装后的原串（int() 失败 → 判错）。
     """
-    s = s.strip().strip('$').strip()
-    boxed = re.search(r'\\boxed\{([^{}]*)\}', s)
-    if boxed:
-        s = boxed.group(1).strip()
-    s = s.strip("[]'\"").strip()
-    s = s.replace(",", "").replace(" ", "")
-    m = re.search(r'-?\d+', s)
-    return m.group(0) if m else s
+    s = re.sub(r'^#{1,4}\s*', '', s.strip())   # GEPA 的 "### 468" 前缀
+    num = _answer_line_number(s)
+    if num is not None:
+        return num.replace(',', '')
+    return _strip_answer_decorations(s).replace(',', '')
 
 
 def evaluate_aime(prediction: str, ground_truth: str) -> bool:
-    """判断 AIME 答案是否正确（0-999 整数）。"""
+    """判断 AIME 答案是否正确（0-999 整数）。
+
+    gold 侧（loader 给的 "### 49" 或裸 "49"）用宽松清理——它是可信的
+    终答，不需要截断守卫；预测侧走 _clean_aime_answer 的严格取数。
+    """
     pred_str = _clean_aime_answer(prediction)
-    gt_str = _clean_aime_answer(ground_truth)
+    gt_clean = re.sub(r'^#{1,4}\s*', '', ground_truth.strip())
+    gt_num = _answer_line_number(gt_clean)
+    gt_str = (gt_num if gt_num is not None
+              else _strip_answer_decorations(gt_clean)).replace(',', '')
     if pred_str == gt_str:
         return True
     try:
@@ -253,21 +425,40 @@ def _normalize_text(s: str) -> str:
     return s
 
 
-def evaluate_hotpotqa(prediction: str, ground_truth: str) -> bool:
-    """HotpotQA 答案比较（规范化精确匹配 + 词边界包含匹配）。"""
+def hotpotqa_em(prediction: str, ground_truth: str) -> bool:
+    """HotpotQA 官方严格 EM：规范化后相等（对齐官方 exact_match_score）。
+
+    26.12.1 审计 §6 定的主判决口径：驱动 correct 字段、反思与 GEPA 分数。
+    """
     pred_clean = _normalize_text(prediction)
     gt_clean = _normalize_text(ground_truth)
     if not gt_clean:
         return not pred_clean
-    if pred_clean == gt_clean:
+    return pred_clean == gt_clean
+
+
+def hotpotqa_containment_match(prediction: str, ground_truth: str) -> bool:
+    """包含匹配（旧口径）：规范化相等，或 gold 与预测互相词边界包含。
+
+    只用于 summary 的双口径记录（hotpotqa_match_modes 块），不进 correct。
+    与官方 EM 的差：预测更笼统（"England" 对 "North West England"）或
+    更具体（"Film director" 对 "director"）都算对，绝对值偏高 2–8pp。
+    """
+    if hotpotqa_em(prediction, ground_truth):
         return True
-    if not pred_clean:
+    pred_clean = _normalize_text(prediction)
+    gt_clean = _normalize_text(ground_truth)
+    if not pred_clean or not gt_clean:
         return False
     if re.search(r'\b' + re.escape(gt_clean) + r'\b', pred_clean):
         return True
     if re.search(r'\b' + re.escape(pred_clean) + r'\b', gt_clean):
         return True
     return False
+
+
+# 主判决 = 官方严格 EM（用户 2026-12-01 定）
+evaluate_hotpotqa = hotpotqa_em
 
 
 # ---------------------------------------------------------------------------

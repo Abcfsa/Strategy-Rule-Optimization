@@ -802,14 +802,17 @@ class SROEngine:
                     sample_dataset=sample.dataset)
                 ok = trace.result.correct
                 correct += ok
-                results.append({
+                row = {
                     "index": i,
                     "problem": sample.problem,
                     "prediction": trace.result.answer,
                     "gold": sample.answer,
                     "correct": bool(ok),
                     "dataset": sample.dataset,
-                })
+                }
+                if "containment_correct" in trace.context:
+                    row["containment_correct"] = trace.context["containment_correct"]
+                results.append(row)
         finally:
             self.test_use_patterns = saved_patterns
             self.dynamic_learning = saved_dyn
@@ -834,13 +837,16 @@ class SROEngine:
                 sample_dataset=sample.dataset)
             ok = trace.result.correct
             correct += ok
-            results.append({
+            row = {
                 "index": i,
                 "problem": sample.problem,
                 "prediction": trace.result.answer,
                 "gold": sample.answer,
                 "correct": bool(ok),
-            })
+            }
+            if "containment_correct" in trace.context:
+                row["containment_correct"] = trace.context["containment_correct"]
+            results.append(row)
         acc = correct / len(val) if val else 0.0
         print(f"\n[Phase 0] initial-prompt baseline: {correct}/{len(val)} = {acc:.2%}")
         return results

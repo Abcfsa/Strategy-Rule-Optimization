@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from sro import SROEngine, TrainSample, get_config
+from sro.grading import GRADING_VERSION, hotpotqa_containment_match
 
 
 def demo() -> None:
@@ -116,7 +117,33 @@ def _save_outputs(
         "val_correct": val_correct,
         "val_total": len(val_results),
         "val_accuracy": (val_correct / len(val_results) if val_results else 0.0),
+        # 判分口径（26.12.1 审计 §8"可追溯"）：判决版本 + 各数据集主口径
+        "grading": {
+            "version": GRADING_VERSION,
+            "hotpotqa_primary": "official_em",
+        },
     }
+    # HotpotQA 双口径汇总（审计 §6）：correct 字段 = 官方 EM；包含匹配
+    # （旧口径，偏高 2–8pp）在各评测段另记，供跨口径对照，不参与训练
+    hp_rows = [r for r in val_results if r.get("dataset") == "hotpotqa"]
+    if hp_rows:
+        def _hp_block(rows: list[dict] | None) -> dict | None:
+            rows = [r for r in (rows or []) if r.get("dataset") == "hotpotqa"
+                    or "dataset" not in r]
+            if not rows:
+                return None
+            em = sum(1 for r in rows if r["correct"])
+            cont = sum(1 for r in rows if r.get("containment_correct", r["correct"]))
+            return {"total": len(rows), "em_correct": em,
+                    "em_accuracy": em / len(rows),
+                    "containment_correct": cont,
+                    "containment_accuracy": cont / len(rows)}
+        summary["hotpotqa_match_modes"] = {
+            "final_eval": _hp_block(val_results),
+            "initial_prompt": _hp_block(initial_baseline),
+            "no_pattern_rerun": _hp_block(no_pattern_rerun),
+            "empty_strategy": _hp_block(empty_strategy),
+        }
     # 初始 prompt 基线（Phase 0）：训练前在同一评估集（test）上的成绩，
     # 与 Phase 2 最终成绩直接可比；提升量 = 最终 − 初始。
     if initial_baseline:
@@ -238,7 +265,7 @@ def run_phase2(engine: SROEngine, eval_set, dataset: str,
         ds_tag = f" [{sample.dataset}]" if "+" in dataset else ""
         print(f"  [{i}/{len(eval_set)}]{ds_tag} {tag} | branch={meta['branch']}"
               f" | pred={answer[:40]!r} | gold={sample.answer[:40]!r}")
-        val_results.append({
+        row = {
             "index": i,
             "problem": sample.problem,
             "prediction": answer,
@@ -249,7 +276,13 @@ def run_phase2(engine: SROEngine, eval_set, dataset: str,
             "dynamic_added": meta.get("dynamic_added", False),
             "matched_examples": meta.get("matched_examples", []),
             "raw": meta.get("raw", ""),
-        })
+        }
+        # HotpotQA 双口径（26.12.1 审计 §6）：主判决 = 官方 EM（上面的 ok），
+        # 包含匹配另记一列，summary 里两个口径都汇总
+        if sample.dataset == "hotpotqa":
+            row["containment_correct"] = bool(
+                hotpotqa_containment_match(answer, sample.answer))
+        val_results.append(row)
     print(f"\n{eval_name} accuracy: {correct}/{len(eval_set)} = {correct / len(eval_set):.2%}")
     return val_results, correct
 

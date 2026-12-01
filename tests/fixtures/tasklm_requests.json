@@ -341,6 +341,7 @@
    "answer": "Paris",
    "context": {
     "answer_type": "freeform",
+    "containment_correct": true,
     "dataset": "hotpotqa",
     "examples_text": "",
     "gold_answer": "Paris",
