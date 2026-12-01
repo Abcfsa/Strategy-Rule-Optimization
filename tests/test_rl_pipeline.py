@@ -536,7 +536,7 @@ def fake_phase2(engine, eval_set, dataset, eval_name):
 eval_set = [TrainSample(f"q{i}", a, "numeric", "gsm8k") for i, a in enumerate(("42", "42", "41"))]
 train = [c["sample"] for c in train_cases]
 eng.run_initial_baseline = lambda eval_set: run_once(eng, eval_set)     # 实例属性不是绑定方法，要自己传 eng
-eng.run_eval_no_patterns = lambda eval_set: events.append(("single",)) or run_once(eng, eval_set)
+eng.run_eval_no_patterns = lambda eval_set, label="Phase 2b": events.append(("single",)) or run_once(eng, eval_set)
 eng.evo_mode = "gepa"                       # 没有显式 initial_prompt → 起始策略是 _default_prompt()，非空
 D = _default_prompt()
 orig_client, orig_model = eng.task_lm.client, eng.task_lm.model
@@ -620,7 +620,7 @@ assert starting_strategy_text(engine_with("Custom.", "gepa"), "gepa") == "Custom
 
 # 空策略对照：抛异常也恢复策略
 eng.task_lm.strategy = Strategy(text="keep", version=3)
-eng.run_eval_no_patterns = lambda eval_set: (_ for _ in ()).throw(RuntimeError("x"))
+eng.run_eval_no_patterns = lambda eval_set, label="Phase 2b": (_ for _ in ()).throw(RuntimeError("x"))
 try:
     run_eval_with_empty_strategy(eng, eval_set); raised = False
 except RuntimeError:
@@ -734,7 +734,7 @@ eng2 = build_engine("gsm8k+math500", strategy="Be careful.")
 eng2.task_lm.enable_thinking, eng2.task_lm.thinking_budget = True, 512
 think_seen = []
 
-def spy_run(eval_set):
+def spy_run(eval_set, label="Phase 2b"):
     think_seen.append((eng2.task_lm.enable_thinking, eng2.task_lm.thinking_budget))
     return [{"correct": True} for _ in eval_set]
 

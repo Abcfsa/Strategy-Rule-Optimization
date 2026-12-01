@@ -783,11 +783,14 @@ class SROEngine:
     # 阶段二：测试与推理
     # ===================================================================
 
-    def run_eval_no_patterns(self, val: list[TrainSample]) -> list[dict]:
-        """Phase 2b 对照组：同 strategy、关 pattern 注入和动态学习，重测 val。
+    def run_eval_no_patterns(self, val: list[TrainSample],
+                             label: str = "Phase 2b") -> list[dict]:
+        """关 pattern 注入和动态学习的单遍评测，跑完恢复原状态。
 
-        用于隔离 pattern 注入的净贡献：Phase 2 成绩 − Phase 2b 成绩 = pattern 贡献。
-        临时关闭 test_use_patterns 和 dynamic_learning，跑完恢复原状态。
+        off 模式用作 Phase 2b 对照组（同 strategy 重测，隔离 pattern 注入
+        的净贡献）；rl_only 模式借它做 strategy_only / empty_strategy 两段
+        单遍评测——调用方传 label 区分打印标签，避免两段都打
+        "[Phase 2b] no-pattern rerun" 被误读成同一段跑了两次。
         """
         saved_patterns, saved_dyn = self.test_use_patterns, self.dynamic_learning
         self.test_use_patterns = False
@@ -817,7 +820,10 @@ class SROEngine:
             self.test_use_patterns = saved_patterns
             self.dynamic_learning = saved_dyn
         acc = correct / len(val) if val else 0.0
-        print(f"[Phase 2b] no-pattern rerun: {correct}/{len(val)} = {acc:.2%}")
+        if label == "Phase 2b":      # off 模式的旧标签，保持日志兼容
+            print(f"[Phase 2b] no-pattern rerun: {correct}/{len(val)} = {acc:.2%}")
+        else:
+            print(f"[{label}] no-pattern single pass: {correct}/{len(val)} = {acc:.2%}")
         return results
 
     def run_initial_baseline(self, val: list[TrainSample]) -> list[dict]:

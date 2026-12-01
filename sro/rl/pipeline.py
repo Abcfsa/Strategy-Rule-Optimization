@@ -59,7 +59,7 @@ def run_eval_with_empty_strategy(engine, eval_set: list[TrainSample]) -> list[di
     saved_text = task_lm.strategy.text
     task_lm.strategy.text = ""
     try:
-        return engine.run_eval_no_patterns(eval_set)
+        return engine.run_eval_no_patterns(eval_set, label="RL empty-strategy")
     finally:
         task_lm.strategy.text = saved_text
 
@@ -158,7 +158,7 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
 
             # 单遍、带策略：隔离 Phase 2 里 KB 注入的净贡献
             before = task_lm.n_calls
-            strategy_only = engine.run_eval_no_patterns(eval_set)
+            strategy_only = engine.run_eval_no_patterns(eval_set, label="RL strategy-only")
             samples["strategy_only"] = task_lm.n_calls - before
 
             # 单遍、空策略：LoRA 权重自身的水平（策略文本在 finally 里恢复）
