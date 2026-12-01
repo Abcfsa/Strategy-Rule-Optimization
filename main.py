@@ -415,8 +415,15 @@ def run_dataset(
     cfg = get_config()
     if cfg.rl_mode != "off":
         cfg.validate_rl()   # RL 配置不合法在这里就停，不等到数据集和模型加载完
-    if not cfg.has_api_key:
-        print("[WARN] OPENAI_API_KEY not set; using placeholder LM (data-flow demo only).")
+    # 进程内引擎（is_vllm=true）不需要 API key，也不走占位实现；
+    # 只有仍走 HTTP 的那一侧没 key 时才告警
+    task_http = not cfg.task_is_vllm
+    reflect_http = not cfg.reflect_is_vllm
+    if (task_http or reflect_http) and not cfg.has_api_key:
+        which = " and ".join(n for n, on in (("task", task_http), ("reflection", reflect_http)) if on)
+        print(f"[WARN] OPENAI_API_KEY not set; the {which} HTTP client(s) will use "
+              "placeholder replies (data-flow demo only). In-process vLLM engines "
+              "(--task-is-vllm/--reflect-is-vllm) do not need a key.")
 
     print(f"########## Loading dataset: {dataset} ##########")
     # 单数据集配额必须是非负整数；混合数据集允许 int 或 "a,b" 字符串
