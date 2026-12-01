@@ -344,9 +344,10 @@ class Config:
         不影响既有流程。
         """
         # 模式开关本身先校验：拼错的取值（如 rlonly）会静默走 RL 路径
-        if self.rl_mode not in ("off", "rl_only"):
+        if self.rl_mode not in ("off", "rl_only", "sro_then_rl"):
             raise ValueError(
-                f"RL_MODE: must be 'off' or 'rl_only' (got '{self.rl_mode}')")
+                "RL_MODE: must be 'off', 'rl_only' or 'sro_then_rl' "
+                f"(got '{self.rl_mode}')")
         # 模型路径：RL 模式靠 Qwen3 聊天模板的 enable_thinking 选项关思考
         # （见 _OpenAIClient.build_api_kwargs），所以只支持 Qwen 系模型。判据是
         # 整条路径或 HF id 里含 qwen / qwq。不能只看最后一段——HuggingFace 缓存

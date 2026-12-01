@@ -351,9 +351,12 @@ def _default_output_dir(dataset: str) -> str:
 
 
 def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir,
-                    skip_initial_baseline, seed, run_params) -> None:
-    """rl_only 模式的整个流程：RL 阶段 → 单端点四轮评测 → 落盘。
+                    skip_initial_baseline, seed, run_params,
+                    val_set=None, n_iters=3) -> None:
+    """rl_only / sro_then_rl 模式的整个流程 → 单端点四轮评测 → 落盘。
 
+    sro_then_rl（M2）：先 SRO 进化（train_and_reflect，val_set 作接受判据），
+    再用进化出的策略做 RL；SRO 迭代历史写 history.json（与 off 模式同键）。
     run_params 由 run_dataset 用与 off 路径同一份取值构造（请求的
     n_train/n_val/n_test 配额、实际收到的开关），这里原样使用、不再改写。
     """
@@ -365,8 +368,11 @@ def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir
     rl = run_rl_only(engine, train, eval_set, dataset=dataset, eval_name=eval_name,
                      cfg=cfg, seed=seed, run_dir=os.path.join(output_dir, "rl"),
                      skip_initial_baseline=skip_initial_baseline,
-                     run_phase2=run_phase2)
-    _save_outputs(Path(output_dir), dataset, cfg, run_params, [], rl.standard,
+                     run_phase2=run_phase2,
+                     sro_first=(cfg.rl_mode == "sro_then_rl"),
+                     n_iters=n_iters, val_set=val_set)
+    _save_outputs(Path(output_dir), dataset, cfg, run_params,
+                  rl.sro_history or [], rl.standard,
                   engine, initial_baseline=rl.initial_baseline,
                   no_pattern_rerun=rl.strategy_only,
                   empty_strategy=rl.empty_strategy,
@@ -467,7 +473,8 @@ def run_dataset(
                                  dynamic_learning,
                                  evo_mode, train_retrieve_ctx, gepa_split, engine)
         _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name,
-                        output_dir, skip_initial_baseline, seed, run_params)
+                        output_dir, skip_initial_baseline, seed, run_params,
+                        val_set=val, n_iters=n_iters)
         return
 
     # Phase 0：初始 prompt 基线（策略=初始版本、KB=空时硬答 val）。
@@ -673,14 +680,17 @@ def build_parser(cfg) -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=str, default=None,
                         help="output directory (default: sro_output_<dataset>_<timestamp>)")
     # ---- RL mode（--rl-mode rl_only；未给的参数沿用 .env 值）----
-    parser.add_argument("--rl-mode", choices=["off", "rl_only"],
+    parser.add_argument("--rl-mode", choices=["off", "rl_only", "sro_then_rl"],
                         default=cfg.rl_mode,
                         help=f"RL mode: off=default two-phase SRO loop / "
                              f"rl_only=LoRA GRPO training on a local Qwen3 model, "
                              f"then four evaluations (initial base weights, standard "
                              f"pipeline, strategy-only, empty-strategy control); "
-                             f"rl_only needs a local model path (--rl-model-path) "
-                             f"and the RL dependencies (trl/peft/vllm) installed "
+                             f"sro_then_rl = SRO evolution first (Phase 1 as usual), "
+                             f"then RL on the evolved strategy, then the same four "
+                             f"evaluations; both need a local model path "
+                             f"(--rl-model-path) and the RL dependencies "
+                             f"(trl/peft/vllm) installed "
                              f"(default from .env: {cfg.rl_mode})")
     parser.add_argument("--rl-model-path", type=str, default=None,
                         help="local weight directory (or HF id) of the model to "

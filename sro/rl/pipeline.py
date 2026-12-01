@@ -73,23 +73,35 @@ class RLOnlyResult:
     standard: list[dict]                    # Phase 2 标准流程（LoRA 权重）
     strategy_only: list[dict]               # 单遍、带策略（LoRA 权重）
     empty_strategy: list[dict]              # 单遍、空策略（LoRA 权重）
-    samples: dict[str, int]                 # 各段评测的 n_calls 差值
+    samples: dict[str, int]                 # 各段评测的 n_calls 差值（sro 段仅 sro_then_rl 非零）
     served_names: dict[str, str]            # 端点上基座 / LoRA 的模型名
     n_train_pool: int                       # 训练池题数（len(train)，进 budget.train_pool）
+    mode: str = "rl_only"                   # rl_only / sro_then_rl
+    sro_history: Optional[list[dict]] = None  # sro_then_rl 的 SRO 迭代历史（rl_only 为 None）
 
 
 def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *,
                 dataset: str, eval_name: str, cfg: Config, seed: int, run_dir: str,
                 skip_initial_baseline: bool, run_phase2: Callable,
                 phase_fn: Optional[Callable] = None,
-                endpoint_factory: Optional[Callable] = None) -> RLOnlyResult:
-    """编排一次 rl_only 流程并返回 RLOnlyResult。
+                endpoint_factory: Optional[Callable] = None,
+                sro_first: bool = False, n_iters: int = 3,
+                val_set: Optional[list[TrainSample]] = None,
+                sro_train_fn: Optional[Callable] = None) -> RLOnlyResult:
+    """编排一次 rl_only / sro_then_rl 流程并返回 RLOnlyResult。
 
-    顺序固定：validate_rl → 设起始策略 → RL 阶段（phase_fn，训练）→
-    起一个端点（基座 + LoRA 两个名字）→ Phase 0 基线（基座名，可跳过）
-    → Phase 2 标准流程（run_phase2，LoRA 名）→ 单遍带策略 → 单遍空
-    策略 → 停端点。client 与 model 在 finally 里恢复，评测抛异常也不
-    留下被替换的状态。
+    顺序固定：validate_rl → [sro_first 时先跑 SRO 进化（train_and_reflect），
+    保留进化出的策略] → 设起始策略（rl_only 用兜底；sro_then_rl 用进化后
+    的策略文本）→ RL 阶段（phase_fn，训练）→ 起一个端点（基座 + LoRA
+    两个名字）→ Phase 0 基线（基座名，可跳过）→ Phase 2 标准流程
+    （run_phase2，LoRA 名）→ 单遍带策略 → 单遍空策略 → 停端点。
+    client 与 model 在 finally 里恢复，评测抛异常也不留下被替换的状态。
+
+    sro_first=True 即 M2 的 sro_then_rl：SRO 阶段走 engine 当前的
+    task/reflection 客户端（HTTP 或进程内引擎，由 is_vllm 开关决定），
+    RL 阶段照常 colocate；SRO 采样数记进 samples["sro"]（n_calls 差值）。
+    sro_train_fn 可注入（测试用假 SRO 训练），None 时用
+    engine.train_and_reflect(train, n_iters, val_set=val_set)。
 
     run_phase2 由调用方（main）传入：run_phase2(engine, eval_set,
     dataset, eval_name) -> (结果列表, 正确数)，复用 RL_MODE=off 的
@@ -104,9 +116,22 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
 
     cfg.validate_rl()
 
-    # 1. 起始策略：RL 采样与后续评测共用这一份策略文本
-    engine.task_lm.strategy = Strategy(
-        text=starting_strategy_text(engine, engine.evo_mode), version=0)
+    samples: dict[str, int] = {"sro": 0}
+    sro_history: Optional[list[dict]] = None   # rl_only 没有 SRO 段，保持 None
+    if sro_first:
+        # 0. SRO 进化阶段（M2 sro_then_rl）：照常 train_and_reflect，
+        #    进化出的策略文本留给 RL 采样与后续评测共用
+        if sro_train_fn is None:
+            sro_train_fn = engine.train_and_reflect
+        before = engine.task_lm.n_calls
+        sro_history = sro_train_fn(train, n_iters=n_iters, val_set=val_set)
+        samples["sro"] = engine.task_lm.n_calls - before
+        evolved_text = engine.task_lm.strategy.text
+        engine.task_lm.strategy = Strategy(text=evolved_text, version=0)
+    else:
+        # 1. 起始策略：RL 采样与后续评测共用这一份策略文本
+        engine.task_lm.strategy = Strategy(
+            text=starting_strategy_text(engine, engine.evo_mode), version=0)
 
     # 2. RL 阶段（训练），产出 adapter
     phase = phase_fn(engine, train, cfg, dataset=dataset, seed=seed, run_dir=run_dir)
@@ -125,7 +150,6 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
     spec = ServeSpec(model_path=cfg.rl_model_path, port=cfg.rl_port,
                      adapter_dir=phase.adapter_dir, lora_rank=cfg.rl_lora_rank,
                      gpu_memory_utilization=utilization)
-    samples: dict[str, int] = {"sro": 0}    # rl_only 没有 SRO 阶段
     initial_baseline: Optional[list[dict]] = None
     standard: Optional[list[dict]] = None
     strategy_only: Optional[list[dict]] = None
@@ -179,6 +203,8 @@ def run_rl_only(engine, train: list[TrainSample], eval_set: list[TrainSample], *
         samples=samples,
         served_names={"base": BASE_MODEL_NAME, "rl": LORA_MODEL_NAME},
         n_train_pool=len(train),
+        mode="sro_then_rl" if sro_first else "rl_only",
+        sro_history=sro_history,
     )
 
 
@@ -195,8 +221,8 @@ def rl_summary_block(result: RLOnlyResult, cfg: Config) -> dict:
         return sum(1 for r in rows if r["correct"]) / len(rows)
 
     phase = result.phase
-    return {
-        "mode": "rl_only",
+    block = {
+        "mode": result.mode,
         "model_path": cfg.rl_model_path,
         "served_names": dict(result.served_names),
         "algorithm": phase.algorithm,
@@ -218,3 +244,6 @@ def rl_summary_block(result: RLOnlyResult, cfg: Config) -> dict:
             "empty_strategy": _accuracy(result.empty_strategy),
         },
     }
+    if result.sro_history is not None:
+        block["sro_iterations"] = result.sro_history
+    return block
