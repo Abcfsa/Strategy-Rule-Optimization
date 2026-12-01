@@ -22,6 +22,29 @@ from .llm import (
 from .knowledge import KnowledgeBase
 
 
+MATCH_METHODS = ("vector", "llm", "random", "none")
+
+
+def parse_match_methods(spec: str) -> list[str]:
+    """解析匹配模式链："llm" → ["llm"]；"llm+random+none" → 三段。
+
+    成员必须是 vector/llm/random/none；空段、未知成员、重复成员都报错
+    （重复没有意义：同一模式评两遍结果相同，徒增预算）。
+    """
+    parts = [p.strip().lower() for p in str(spec).split("+")]
+    if not parts or any(not p for p in parts):
+        raise ValueError(f"test_match_method: empty segment in {spec!r}")
+    for p in parts:
+        if p not in MATCH_METHODS:
+            raise ValueError(
+                f"test_match_method: unknown mode {p!r} in {spec!r}; "
+                f"choose from {'/'.join(MATCH_METHODS)}, joined with '+' "
+                f"for sequential eval passes (e.g. llm+random+none)")
+    if len(set(parts)) != len(parts):
+        raise ValueError(f"test_match_method: duplicate mode in {spec!r}")
+    return parts
+
+
 def _clean_markdown(text: str) -> str:
     """Strip ``` code fence wrapping from reflection output."""
     text = text.strip()
@@ -54,7 +77,6 @@ class SROEngine:
         match_threshold: float = 0.6,   # 命中阈值
         top_k: int = 3,                  # 检索条数
         dynamic_learning: bool = True,   # miss 时是否走动态学习
-        test_use_patterns: bool = True,  # 测试时是否注入短期规律作 context
         evo_mode: str = "classic",
         train_retrieve_ctx: bool = True,
         max_metric_calls: int = 150,
@@ -121,11 +143,12 @@ class SROEngine:
         self.extract_patterns_on_reject = (cfg.extract_patterns_on_reject
                                            if extract_patterns_on_reject is None
                                            else bool(extract_patterns_on_reject))
-        self.test_match_method = (test_match_method or cfg.test_match_method).lower()
-        if self.test_match_method not in ("vector", "llm", "random"):
-            raise ValueError(
-                f"unknown test_match_method {self.test_match_method!r}; "
-                f"choose 'vector', 'llm' or 'random'")
+        # 匹配模式链：单模式或加号链（llm+random+none）。引擎任意时刻只按
+        # 一个模式工作（self.test_match_method）；链由 main 的评测循环逐段
+        # 切换。none = 不注入 pattern 且关动态学习（纯策略硬答）。
+        self.test_match_methods = parse_match_methods(
+            test_match_method or cfg.test_match_method)
+        self.test_match_method = self.test_match_methods[0]
         self.llm_match_recall_k = cfg.llm_match_recall_k
         self.random_match_recall_n = cfg.random_match_recall_n
         # random 模式的抽样 rng：用 seed 派生，保证同 seed 可复现
@@ -133,7 +156,6 @@ class SROEngine:
         self.match_threshold = match_threshold
         self.top_k = top_k
         self.dynamic_learning = dynamic_learning
-        self.test_use_patterns = test_use_patterns
         self.evo_mode = evo_mode
         self.train_retrieve_ctx = train_retrieve_ctx
         self.max_metric_calls = max_metric_calls
@@ -651,7 +673,7 @@ class SROEngine:
         SRO-specific additions (deviations from the paper, documented):
         - KB coexistence: short patterns from each minibatch go to KB, same
           as gepa mode (pure-NPO baseline: disable via TRAIN_RETRIEVE_CTX /
-          TEST_USE_PATTERNS)
+          TEST_MATCH_METHOD=none)
         - MAX_PROMPT_LENGTH guard: revision too long -> skip this round,
           lineage keeps P(i) (paper has no length cap; prompts grow freely)
         - REGULARIZED_VERIFY is ignored here (warned in train_and_reflect)
@@ -792,8 +814,8 @@ class SROEngine:
         单遍评测——调用方传 label 区分打印标签，避免两段都打
         "[Phase 2b] no-pattern rerun" 被误读成同一段跑了两次。
         """
-        saved_patterns, saved_dyn = self.test_use_patterns, self.dynamic_learning
-        self.test_use_patterns = False
+        saved_method, saved_dyn = self.test_match_method, self.dynamic_learning
+        self.test_match_method = "none"
         self.dynamic_learning = False
         try:
             results = []
@@ -817,7 +839,7 @@ class SROEngine:
                     row["containment_correct"] = trace.context["containment_correct"]
                 results.append(row)
         finally:
-            self.test_use_patterns = saved_patterns
+            self.test_match_method = saved_method
             self.dynamic_learning = saved_dyn
         acc = correct / len(val) if val else 0.0
         if label == "Phase 2b":      # off 模式的旧标签，保持日志兼容
@@ -907,17 +929,16 @@ class SROEngine:
         """
         sd = sample.dataset if sample is not None else ""
         at = sample.answer_type if sample is not None else None
-        # ---- 匹配机制：按 test_match_method 分发 ----
-        if self.test_use_patterns:
-            if self.test_match_method == "llm":
-                hits = self._llm_match(question)
-            elif self.test_match_method == "random":
-                hits = self._random_match(question)
-            else:
-                hits = self.kb.retrieve(question, k=self.top_k,
-                                        threshold=self.match_threshold)
-        else:
+        # ---- 匹配机制：按 test_match_method 分发（none=不注入）----
+        if self.test_match_method == "llm":
+            hits = self._llm_match(question)
+        elif self.test_match_method == "random":
+            hits = self._random_match(question)
+        elif self.test_match_method == "none":
             hits = []
+        else:
+            hits = self.kb.retrieve(question, k=self.top_k,
+                                    threshold=self.match_threshold)
         hit = bool(hits)
 
         meta: dict = {"branch": "match" if hit else "miss",
@@ -931,8 +952,8 @@ class SROEngine:
             meta["dynamic_added"] = False
             if verbose:
                 print(f"[MATCH] hit {len(hits)} patterns -> answering directly")
-        elif self.dynamic_learning:
-            # ===== 不匹配分支：动态学习机制 =====
+        elif self.dynamic_learning and self.test_match_method != "none":
+            # ===== 不匹配分支：动态学习机制（none 模式不走：纯策略硬答）=====
             answer, trace = self._dynamic_learning(question, meta, verbose,
                                                    sample=sample)
         else:
@@ -967,11 +988,11 @@ class SROEngine:
         # 3) 第二轮测试：用长期策略 + 这条临时规律重新检索并回答
         if verbose:
             print("[MISS] dynamic learning triggered: induce temporary pattern -> second-round attempt")
-        if self.test_use_patterns:
+        if self.test_match_method != "none":
             hits = self.kb.retrieve(question, k=self.top_k,
                                    threshold=0.0)  # 临时放宽，确保取到刚加的
         else:
-            hits = []  # test_use_patterns 关闭：规律照归纳入 KB，但不注入 context
+            hits = []  # none 模式：规律照归纳入 KB，但不注入 context
         trace = self.task_lm.run(
             question, context_examples=hits,
             answer_type=sample.answer_type if sample is not None else None,

@@ -49,8 +49,6 @@ DEFAULTS = {
     "N_ITERS": "3",
     "SEED": "42",
     "DYNAMIC_LEARNING": "true",
-    "TEST_USE_PATTERNS": "true",
-    "TEST_NO_PATTERN_RERUN": "false",
     "EXTRACT_PATTERNS_ON_REJECT": "false",  # GEPA: prompt 被拒绝时是否仍提取 patterns
     # ---- 进化模式参数（classic / gepa / npo）----
     "EVO_MODE": "classic",
@@ -76,8 +74,10 @@ DEFAULTS = {
     # ---- STEVE 正则化验证（第二机制）----
     "REGULARIZED_VERIFY": "false",  # true=GEPA候选接受前加保留集回归门控(λ_t=1.5+0.1(t-1))
     # ---- 测试时匹配方法 ----
-    "TEST_MATCH_METHOD": "vector",  # vector=纯cosine(现状) / llm=向量粗召回+LLM精选(retrieve-then-rerank)
-                                    # / random=向量粗召回 top-N 后无判据随机抽 k 条（消融用）
+    # vector=纯cosine / llm=向量粗召回+LLM精选 / random=粗召回后随机抽k（消融）
+    # / none=不注入pattern且关动态学习（纯策略硬答）。
+    # 加号链（如 llm+random+none）= 训练一次后按序逐模式各评一遍 test。
+    "TEST_MATCH_METHOD": "vector",
     "LLM_MATCH_RECALL_K": "10",     # llm 模式：向量粗召回的候选数（LLM 从中判断哪些真正适用）
     "RANDOM_MATCH_RECALL_N": "10",  # random 模式：粗召回候选数 N（从中随机抽 TOP_K 条注入）
     "MATCH_JUDGE_MODEL": "",        # llm 精选用的模型；空=继承 REFLECTION_MODEL
@@ -157,8 +157,6 @@ class Config:
     n_iters: int
     seed: int
     dynamic_learning: bool
-    test_use_patterns: bool
-    test_no_pattern_rerun: bool
     extract_patterns_on_reject: bool
     evo_mode: str
     train_retrieve_ctx: bool
@@ -260,8 +258,6 @@ class Config:
             n_iters=int(g("N_ITERS")),
             seed=int(g("SEED")),
             dynamic_learning=_parse_bool(g("DYNAMIC_LEARNING")),
-            test_use_patterns=_parse_bool(g("TEST_USE_PATTERNS")),
-            test_no_pattern_rerun=_parse_bool(g("TEST_NO_PATTERN_RERUN")),
             extract_patterns_on_reject=_parse_bool(g("EXTRACT_PATTERNS_ON_REJECT")),
             evo_mode=g("EVO_MODE"),
             train_retrieve_ctx=_parse_bool(g("TRAIN_RETRIEVE_CTX")),

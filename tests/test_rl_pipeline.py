@@ -643,7 +643,7 @@ L._get_task_client = lambda: RecordingClient()     # 任务模型回复 "Answer:
 tiny = [TrainSample(f"q{i}", "42", "numeric", "gsm8k") for i in range(4)]
 saved_load = D.load
 D.load = lambda dataset, **kw: (list(tiny), list(tiny), list(tiny))
-run = lambda out: m.run_dataset("gsm8k", 4, 4, 4, 1, 42, False, out, "classic", False, False)
+run = lambda out: m.run_dataset("gsm8k", 4, 4, 4, 1, 42, False, out, "classic", False)
 summary = lambda out: json.load(open(os.path.join(out, "summary.json"), encoding="utf-8"))
 
 # off：原路径，summary 没有新键
@@ -691,10 +691,9 @@ assert s["initial_prompt"]["accuracy"] == 1.0 and s["val_accuracy"] == 1.0
 assert s["no_pattern_rerun"]["total"] == 4 and s["empty_strategy"]["total"] == 4
 assert s["rl"]["samples"] == {"sro": 0, "initial_baseline": 4, "standard": 4,
                               "strategy_only": 4, "empty_strategy": 4}
-# run_params 记的是实际传入的参数：summary 没有 test_no_pattern_rerun / gepa_split
-# 这两个键（它们随 run_params 进 config.json），所以这四项从 config.json 查
+# run_params 记的是实际传入的参数（随 run_params 进 config.json），从 config.json 查
 c_rl = json.load(open(os.path.join(out_rl, "config.json"), encoding="utf-8"))
-assert (c_rl["n_iters"], c_rl["n_test"], c_rl["test_no_pattern_rerun"], c_rl["gepa_split"]) == (1, 4, True, False)
+assert (c_rl["n_iters"], c_rl["n_test"], c_rl["gepa_split"]) == (1, 4, False)
 assert os.path.isdir(os.path.join(out_rl, "rl", "adapter"))
 assert os.path.isfile(os.path.join(out_rl, "empty_strategy.json"))
 

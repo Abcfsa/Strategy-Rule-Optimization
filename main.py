@@ -58,12 +58,16 @@ def _save_outputs(
     no_pattern_rerun: list[dict] | None = None,
     empty_strategy: list[dict] | None = None,
     rl_block: dict | None = None,
+    mode_results: dict[str, list[dict]] | None = None,
 ) -> None:
     """Save run artifacts to out_dir (mirrors gepa_aime_v3 multi-file output).
 
     run_params: the actual values used this run (CLI overrides applied),
     so config.json/summary.json reflect what executed, not the .env defaults.
-    no_pattern_rerun: Phase 2b 对照组逐题结果（TEST_NO_PATTERN_RERUN 开启时）。
+    no_pattern_rerun: none 模式段的逐题结果（匹配链含 none 时；旧 Phase 2b）。
+    mode_results: 匹配链逐模式逐题结果（off 模式）。多于一个模式时每个
+    模式另写 val_results_<mode>.json，summary 加 match_modes 块；
+    val_results.json 始终存第一个模式（兼容旧分析脚本）。
     empty_strategy / rl_block: rl_only 模式的空策略对照逐题结果与 rl 汇总块。
     rl_block 非 None 时才写 summary 的 rl / empty_strategy 键与明细文件；
     为 None（RL_MODE=off）时输出与旧版完全一致。
@@ -123,6 +127,15 @@ def _save_outputs(
             "hotpotqa_primary": "official_em",
         },
     }
+    # 匹配链逐模式汇总（off 模式且链长 >1 时）：每个模式的 correct/accuracy
+    if mode_results and len(mode_results) > 1:
+        summary["match_modes"] = {
+            m: {"correct": sum(1 for r in rows if r["correct"]),
+                "total": len(rows),
+                "accuracy": (sum(1 for r in rows if r["correct"]) / len(rows)
+                             if rows else 0.0)}
+            for m, rows in mode_results.items()
+        }
     # HotpotQA 双口径汇总（审计 §6）：correct 字段 = 官方 EM；包含匹配
     # （旧口径，偏高 2–8pp）在各评测段另记，供跨口径对照，不参与训练
     hp_rows = [r for r in val_results if r.get("dataset") == "hotpotqa"]
@@ -160,8 +173,8 @@ def _save_outputs(
     else:
         summary["initial_prompt"] = None
         summary["val_improvement_vs_initial"] = None
-    # Phase 2b 对照组（TEST_NO_PATTERN_RERUN）：同 strategy 关 pattern 复测，
-    # 与正常 Phase 2 之差即 pattern 注入的净贡献
+    # none 模式段（匹配链含 none 时）：同 strategy 关 pattern 与动态学习，
+    # 与第一模式之差即 pattern 注入的净贡献（旧 Phase 2b 对照）
     if no_pattern_rerun:
         np_correct = sum(1 for r in no_pattern_rerun if r["correct"])
         summary["no_pattern_rerun"] = {
@@ -210,6 +223,12 @@ def _save_outputs(
     (out_dir / "val_results.json").write_text(
         json.dumps(val_results, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # 匹配链逐模式明细（链长 >1 时）：val_results_<mode>.json
+    if mode_results and len(mode_results) > 1:
+        for m, rows in mode_results.items():
+            (out_dir / f"val_results_{m}.json").write_text(
+                json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
     # val_no_pattern.json — Phase 2b 对照组逐题成绩（no-pattern rerun 开启时）
     if no_pattern_rerun is not None:
         (out_dir / "val_no_pattern.json").write_text(
@@ -233,6 +252,9 @@ def _save_outputs(
     print("  - patterns.json      (all short-term patterns)")
     print("  - val_results.json   (per-question results + trajectories)")
     print("  - history.json       (per-iteration training records)")
+    if mode_results and len(mode_results) > 1:
+        for m in mode_results:
+            print(f"  - val_results_{m}.json (match-mode '{m}' per-question results)")
     if no_pattern_rerun is not None:
         print("  - val_no_pattern.json (no-pattern rerun per-question results)")
     if empty_strategy is not None:
@@ -240,7 +262,7 @@ def _save_outputs(
 
 
 def run_phase2(engine: SROEngine, eval_set, dataset: str,
-               eval_name: str) -> tuple[list[dict], int]:
+               eval_name: str, mode: str | None = None) -> tuple[list[dict], int]:
     """Phase 2：在 eval_set 上逐题推理并判分，返回 (逐题结果, 正确数)。
 
     原 run_dataset 的内联循环原样搬出（打印与结果字段不变），仅判分一处
@@ -249,7 +271,8 @@ def run_phase2(engine: SROEngine, eval_set, dataset: str,
     等价（set_dataset 总会注册判分器）。rl_only 模式复用本函数做
     Phase 2 标准流程评测。
     """
-    print(f"\n########## Phase 2: Inference eval on {eval_name} ({len(eval_set)} samples) ##########")
+    mode_tag = f" [match={mode}]" if mode else ""
+    print(f"\n########## Phase 2: Inference eval on {eval_name}{mode_tag} ({len(eval_set)} samples) ##########")
     val_results: list[dict] = []
     correct = 0
     for i, sample in enumerate(eval_set, 1):
@@ -288,7 +311,7 @@ def run_phase2(engine: SROEngine, eval_set, dataset: str,
 
 
 def _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
-                dynamic_learning, test_use_patterns, test_no_pattern_rerun,
+                dynamic_learning,
                 evo_mode, train_retrieve_ctx, gepa_split, engine) -> dict:
     """构造 run_params（实际生效参数，写入 config.json / summary.json）。
 
@@ -299,13 +322,11 @@ def _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
         "n_train": n_train, "n_val": n_val, "n_test": n_test,
         "eval_on": eval_name, "n_iters": n_iters,
         "seed": seed, "dynamic_learning": dynamic_learning,
-        "test_use_patterns": test_use_patterns,
-        "test_no_pattern_rerun": test_no_pattern_rerun,
         "extract_patterns_on_reject": engine.extract_patterns_on_reject,
         "evo_mode": evo_mode, "train_retrieve_ctx": train_retrieve_ctx,
         "gepa_split": gepa_split,
         "pattern_gen_mode": engine.pattern_gen_mode,
-        "test_match_method": engine.test_match_method,
+        "test_match_method": "+".join(engine.test_match_methods),
         "reflect_wrong_only": engine.reflect_wrong_only,
         "regularized_verify": engine.regularized_verify,
         "npo_window": engine.npo_window,
@@ -333,8 +354,7 @@ def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir
     """rl_only 模式的整个流程：RL 阶段 → 单端点四轮评测 → 落盘。
 
     run_params 由 run_dataset 用与 off 路径同一份取值构造（请求的
-    n_train/n_val/n_test 配额、实际收到的开关，test_no_pattern_rerun
-    钉 True——三轮对照总是跑），这里原样使用、不再改写。
+    n_train/n_val/n_test 配额、实际收到的开关），这里原样使用、不再改写。
     """
     # sro.rl.pipeline 只在这里导入：RL_MODE=off 的进程不引入 trl/peft/vllm
     from sro.rl.pipeline import run_rl_only, rl_summary_block
@@ -355,13 +375,12 @@ def _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name, output_dir
 def run_dataset(
     dataset: str, n_train, n_val, n_test, n_iters: int,
     seed: int, dynamic_learning: bool, output_dir: str | None,
-    evo_mode: str, train_retrieve_ctx: bool, test_use_patterns: bool,
+    evo_mode: str, train_retrieve_ctx: bool,
     gepa_split: bool = False, pattern_gen_mode: str | None = None,
     test_match_method: str | None = None, reflect_wrong_only: bool | None = None,
     regularized_verify: bool | None = None, npo_window: int | None = None,
     cross_aware_gen: bool | None = None,
     initial_prompt: str | None = None,
-    test_no_pattern_rerun: bool | None = None,
     extract_patterns_on_reject: bool | None = None,
     task_temperature: float | None = None,
     reflection_temperature: float | None = None,
@@ -375,9 +394,10 @@ def run_dataset(
 
     GEPA 协议三集分工：Phase 0 (optional) 初始 prompt 基线跑 test；
     Phase 1 在 train 上反思迭代，候选接受与否由 val 表现决定（gepa/npo 模式）；
-    Phase 2 最终推理评估跑 test（优化结束后只评一次）。test 为空时 Phase 0/2
-    回退用 val 并告警。Phase 2b (optional) 同 strategy 关 pattern 重测 test，
-    隔离 pattern 注入的净贡献。
+    Phase 2 最终推理评估跑 test。test 为空时 Phase 0/2 回退用 val 并告警。
+    test_match_method 可为加号链（llm+random+none）：训练一次，按序逐模式
+    各评一遍 test；none = 不注入 pattern 且关动态学习（旧 Phase 2b 对照，
+    链尾 +none 即旧 --test-no-pattern-rerun）。
 
     rl_only 模式（cfg.rl_mode != "off"）在 set_dataset 后转 _run_rl_dataset
     （RL 阶段 + 四轮评测），不走下面的两阶段循环。
@@ -416,7 +436,6 @@ def run_dataset(
     engine = SROEngine(
         match_threshold=cfg.match_threshold, top_k=cfg.top_k,
         dynamic_learning=dynamic_learning,
-        test_use_patterns=test_use_patterns,
         evo_mode=evo_mode, train_retrieve_ctx=train_retrieve_ctx,
         max_metric_calls=cfg.max_metric_calls, minibatch_size=cfg.minibatch_size,
         max_prompt_length=cfg.max_prompt_length, seed=seed,
@@ -438,11 +457,10 @@ def run_dataset(
     engine.set_dataset(dataset, gepa_split=gepa_split)   # inject the matching grader
 
     # rl_only：RL 阶段 + 单端点四轮评测，不走下面的 SRO 两阶段循环。
-    # run_params 与 off 路径同一份取值（请求的配额、实际收到的开关），
-    # 只有 test_no_pattern_rerun 钉成 True：三轮对照在 RL 模式下总是跑。
+    # run_params 与 off 路径同一份取值（请求的配额、实际收到的开关）。
     if cfg.rl_mode != "off":
         run_params = _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
-                                 dynamic_learning, test_use_patterns, True,
+                                 dynamic_learning,
                                  evo_mode, train_retrieve_ctx, gepa_split, engine)
         _run_rl_dataset(cfg, engine, train, eval_set, dataset, eval_name,
                         output_dir, skip_initial_baseline, seed, run_params)
@@ -460,29 +478,35 @@ def run_dataset(
     history = engine.train_and_reflect(train, n_iters=n_iters, verbose=True,
                                        val_set=val)
 
-    val_results, _ = run_phase2(engine, eval_set, dataset, eval_name)
-
-    # Phase 2b：no-pattern 复测（同一 strategy，关 pattern 注入和动态学习）。
-    # 仅 test_use_patterns=True 时有意义（否则 Phase 2 已是纯策略硬答，复测结果相同）。
-    no_pattern_rerun: list[dict] | None = None
-    rerun_on = (cfg.test_no_pattern_rerun
-                if test_no_pattern_rerun is None
-                else test_no_pattern_rerun)
-    if rerun_on and not test_use_patterns:
-        print("\n[Phase 2b] no-pattern rerun ignored: test_use_patterns is off "
-              "(Phase 2 already answers with strategy only)")
-    elif rerun_on:
-        print(f"\n########## Phase 2b: No-pattern rerun on {eval_name} ##########")
-        no_pattern_rerun = engine.run_eval_no_patterns(eval_set)
+    # Phase 2 按匹配模式链逐段评测：训练只做一次，每个模式把引擎切到
+    # 对应模式后完整评一遍 eval_set。每段前重置 random 匹配的 RNG 到
+    # seed，模式之间独立可比、不受链中位置影响。none 段同时关动态学习
+    # （与旧 Phase 2b 对照同口径），跑完恢复。
+    import random as _random
+    mode_results: dict[str, list[dict]] = {}
+    saved_dyn = engine.dynamic_learning
+    for mode in engine.test_match_methods:
+        engine.test_match_method = mode
+        engine._random_match_rng = _random.Random(seed)
+        engine.dynamic_learning = False if mode == "none" else saved_dyn
+        try:
+            rows, _ = run_phase2(engine, eval_set, dataset, eval_name, mode=mode)
+        finally:
+            engine.dynamic_learning = saved_dyn
+        mode_results[mode] = rows
+    first_mode = engine.test_match_methods[0]
+    val_results = mode_results[first_mode]
+    no_pattern_rerun = mode_results.get("none")
 
     # ---- save outputs ----
     run_params = _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
-                             dynamic_learning, test_use_patterns, rerun_on,
+                             dynamic_learning,
                              evo_mode, train_retrieve_ctx, gepa_split, engine)
     if output_dir is None:
         output_dir = _default_output_dir(dataset)
     _save_outputs(Path(output_dir), dataset, cfg, run_params, history,
-                  val_results, engine, initial_baseline, no_pattern_rerun)
+                  val_results, engine, initial_baseline, no_pattern_rerun,
+                  mode_results=mode_results)
 
 
 def build_parser(cfg) -> argparse.ArgumentParser:
@@ -519,11 +543,6 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                         help="enable dynamic learning on miss (default from .env)")
     parser.add_argument("--no-dynamic", dest="dynamic_learning", action="store_false",
                         help="disable dynamic learning on miss")
-    parser.add_argument("--test-use-patterns", action="store_true",
-                        default=cfg.test_use_patterns,
-                        help="inject KB short-term patterns as context at test time (default from .env)")
-    parser.add_argument("--no-test-patterns", dest="test_use_patterns", action="store_false",
-                        help="disable injecting short-term patterns as context at test time")
     parser.add_argument("--evo-mode", choices=["gepa", "classic", "npo"],
                         default=cfg.evo_mode,
                         help=f"evolution mode: classic=full-train rounds / gepa=Pareto+budget / "
@@ -548,11 +567,13 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                         default=None,
                         help="short-term pattern generation mode: basic=max 6 patterns/reflect (default from .env), "
                              "rich=multi-angle extraction + error clustering (~6x more patterns, ~6x reflection cost)")
-    parser.add_argument("--test-match-method", choices=["vector", "llm", "random"],
-                        default=None,
+    parser.add_argument("--test-match-method", type=str, default=None,
                         help="test-time pattern matching: vector=cosine only (default from .env), "
                              "llm=vector recall + LLM applicability judge (retrieve-then-rerank, +1 LLM call per test question), "
-                             "random=vector recall top-N + random k (no applicability judge; ablation)")
+                             "random=vector recall top-N + random k (no applicability judge; ablation), "
+                             "none=no pattern injection and dynamic learning off (strategy-only). "
+                             "Chain with '+' (e.g. llm+random+none) to train once and eval test "
+                             "once per mode in order; +none replaces the old --test-no-pattern-rerun")
     parser.add_argument("--reflect-wrong-only", action="store_true",
                         default=None,
                         help="STEVE-style error-driven reflection: extract lessons/diagnostics ONLY from "
@@ -585,16 +606,6 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                              "Works with --cross-aware-gen: pattern-extraction prompts see "
                              "this text as the current strategy from iteration 1 "
                              "(default from .env: INITIAL_PROMPT; env blank = not set)")
-    parser.add_argument("--test-no-pattern-rerun", action="store_true",
-                        default=None,
-                        help="after the normal Phase 2 eval, re-run test once more with the SAME "
-                             "final strategy but patterns/dynamic-learning OFF (isolates how much "
-                             "pattern injection contributes); only meaningful with "
-                             "--test-use-patterns, ignored with a warning otherwise "
-                             "(default from .env: TEST_NO_PATTERN_RERUN)")
-    parser.add_argument("--no-test-no-pattern-rerun", dest="test_no_pattern_rerun",
-                        action="store_false",
-                        help="disable the no-pattern rerun pass")
     parser.add_argument("--extract-patterns-on-reject", action="store_true",
                         default=None,
                         help="GEPA mode: still extract short-term patterns into KB from "
@@ -718,12 +729,11 @@ def main() -> None:
         run_dataset(args.dataset, args.n_train, args.n_val, args.n_test,
                     args.n_iters,
                     args.seed, args.dynamic_learning, args.output_dir,
-                    args.evo_mode, args.train_retrieve_ctx, args.test_use_patterns,
+                    args.evo_mode, args.train_retrieve_ctx,
                     args.gepa_split, args.pattern_gen_mode,
                     args.test_match_method, args.reflect_wrong_only,
                     args.regularized_verify, args.npo_window,
                     args.cross_aware_gen, args.initial_prompt,
-                    args.test_no_pattern_rerun,
                     args.extract_patterns_on_reject,
                     args.task_temperature, args.reflection_temperature,
                     args.task_max_tokens, args.reflection_max_tokens,
