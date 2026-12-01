@@ -161,6 +161,43 @@ finally:
     D.load = saved_load
 
 # ---------------------------------------------------------------------------
+# --max-metric-calls：CLI 覆盖进引擎与 run_params
+# ---------------------------------------------------------------------------
+import sro.llm as L2
+L2.Embedder = FakeEmbedder
+L2._get_task_client = lambda: RecordingClient()
+D.load = lambda dataset, **kw: (list(tiny), list(tiny), list(tiny))
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "budget")
+        m.run_dataset("gsm8k", 4, 4, 4, 1, 42, False, out, "classic", False,
+                      max_metric_calls=77)
+        c = json.load(open(os.path.join(out, "config.json"), encoding="utf-8"))
+        check("budget override recorded", c["max_metric_calls"], 77)
+        out2 = os.path.join(tmp, "budget_default")
+        m.run_dataset("gsm8k", 4, 4, 4, 1, 42, False, out2, "classic", False)
+        c2 = json.load(open(os.path.join(out2, "config.json"), encoding="utf-8"))
+        from sro.config import get_config
+        check("budget default recorded", c2["max_metric_calls"],
+              get_config().max_metric_calls)
+finally:
+    D.load = saved_load
+
+# CLI 解析：--max-metric-calls 与 --sro-vllm-quantization
+import main as m2
+from sro.config import get_config as gc2
+parser = m2.build_parser(gc2())
+a = parser.parse_args(["--max-metric-calls", "77",
+                       "--sro-vllm-quantization", "bitsandbytes"])
+check("cli budget", a.max_metric_calls, 77)
+check("cli quant", a.sro_vllm_quantization, "bitsandbytes")
+cfg_s = gc2()
+saved_q = cfg_s.sro_vllm_quantization
+m2._apply_rl_overrides(cfg_s, a)
+check("quant into singleton", cfg_s.sro_vllm_quantization, "bitsandbytes")
+cfg_s.sro_vllm_quantization = saved_q
+
+# ---------------------------------------------------------------------------
 if FAILS:
     print(f"match modes: {len(FAILS)} FAILED")
     for f in FAILS:
