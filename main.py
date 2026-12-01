@@ -325,6 +325,7 @@ def _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
         "extract_patterns_on_reject": engine.extract_patterns_on_reject,
         "evo_mode": evo_mode, "train_retrieve_ctx": train_retrieve_ctx,
         "gepa_split": gepa_split,
+        "max_metric_calls": engine.max_metric_calls,
         "pattern_gen_mode": engine.pattern_gen_mode,
         "test_match_method": "+".join(engine.test_match_methods),
         "reflect_wrong_only": engine.reflect_wrong_only,
@@ -389,6 +390,7 @@ def run_dataset(
     task_thinking_budget: int | None = None,
     reflection_thinking_budget: int | None = None,
     skip_initial_baseline: bool = False,
+    max_metric_calls: int | None = None,
 ) -> None:
     """Load a real dataset and run the two-phase loop, then save outputs.
 
@@ -437,7 +439,9 @@ def run_dataset(
         match_threshold=cfg.match_threshold, top_k=cfg.top_k,
         dynamic_learning=dynamic_learning,
         evo_mode=evo_mode, train_retrieve_ctx=train_retrieve_ctx,
-        max_metric_calls=cfg.max_metric_calls, minibatch_size=cfg.minibatch_size,
+        max_metric_calls=(cfg.max_metric_calls if max_metric_calls is None
+                          else max_metric_calls),
+        minibatch_size=cfg.minibatch_size,
         max_prompt_length=cfg.max_prompt_length, seed=seed,
         pattern_gen_mode=pattern_gen_mode,
         test_match_method=test_match_method,
@@ -548,6 +552,11 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                         help=f"evolution mode: classic=full-train rounds / gepa=Pareto+budget / "
                              f"npo=single-lineage sliding-window teacher revision "
                              f"(default from .env: {cfg.evo_mode})")
+    parser.add_argument("--max-metric-calls", type=int, default=None,
+                        help="GEPA budget: max scored metric calls (minibatch + val evals) "
+                             "before stopping the evolution loop; n_iters is ignored in "
+                             "gepa mode (default from .env: MAX_METRIC_CALLS="
+                             f"{cfg.max_metric_calls})")
     parser.add_argument("--npo-window", type=int, default=None,
                         help="NPO sliding-window size W: number of recent prompt versions the "
                              "teacher sees (default from .env: NPO_WINDOW; W=1 degrades to "
@@ -638,6 +647,26 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                         help=f"ReflectionLM thinking budget (same semantics as "
                              f"--task-thinking-budget) (default from .env: "
                              f"{cfg.reflection_thinking_budget})")
+    parser.add_argument("--task-is-vllm", action="store_true", default=None,
+                        help="the task endpoint is a vLLM server: handle it with the "
+                             "vLLM protocol (chat_template_kwargs thinking switch, thinking "
+                             "budget two-pass, reasoning-field reassembly) instead of "
+                             "base_url sniffing (default from .env: TASK_IS_VLLM)")
+    parser.add_argument("--no-task-is-vllm", dest="task_is_vllm", action="store_false",
+                        help="task endpoint is not vLLM (auto-detect by base_url)")
+    parser.add_argument("--reflect-is-vllm", action="store_true", default=None,
+                        help="the reflection endpoint is a vLLM server (same semantics "
+                             "as --task-is-vllm) (default from .env: REFLECT_IS_VLLM)")
+    parser.add_argument("--no-reflect-is-vllm", dest="reflect_is_vllm", action="store_false",
+                        help="reflection endpoint is not vLLM (auto-detect by base_url)")
+    parser.add_argument("--sro-vllm-quantization", type=str, default=None,
+                        help="quantization for the in-process vLLM engines (only with "
+                             "--task-is-vllm/--reflect-is-vllm). Values: '' (empty=bf16, no "
+                             "quantization), bitsandbytes (on-the-fly 4-bit NF4, needs "
+                             "pip install bitsandbytes, original weights OK), awq / gptq / "
+                             "awq_marlin / gptq_marlin / fp8 (need pre-quantized weights; "
+                             "fp8 needs Hopper+, not A800) "
+                             "(default from .env: SRO_VLLM_QUANTIZATION)")
     parser.add_argument("--skip-initial-baseline", action="store_true",
                         help="skip the Phase 0 initial-prompt baseline on val "
                              "(saves |val| extra LLM calls; summary fields become null)")
@@ -703,15 +732,19 @@ def build_parser(cfg) -> argparse.ArgumentParser:
 
 
 def _apply_rl_overrides(cfg, args) -> None:
-    """把 CLI 上显式给出的 RL 参数拷到配置单例（run_dataset 读它）。
+    """把 CLI 上显式给出的 RL / 端点参数拷到配置单例（run_dataset 读它）。
 
-    None=该参数未给，沿用 .env 值；除这些 rl_* 字段外不动其它配置。
+    None=该参数未给，沿用 .env 值；除这些字段外不动其它配置。
+    task_is_vllm / reflect_is_vllm 也在这里生效：客户端工厂
+    （_get_task_client / _get_reflection_client）首次调用时读单例。
     """
     for name in ("rl_mode", "rl_model_path", "rl_steps", "rl_prompts_per_step",
                  "rl_group_size", "rl_learning_rate", "rl_lora_rank",
                  "rl_max_completion_tokens", "rl_temperature", "rl_beta",
                  "rl_loss_type", "rl_use_vllm", "rl_port",
-                 "rl_eval_gpu_mem_util"):
+                 "rl_eval_gpu_mem_util",
+                 "task_is_vllm", "reflect_is_vllm",
+                 "sro_vllm_quantization"):
         value = getattr(args, name, None)
         if value is not None:
             setattr(cfg, name, value)
@@ -738,7 +771,8 @@ def main() -> None:
                     args.task_temperature, args.reflection_temperature,
                     args.task_max_tokens, args.reflection_max_tokens,
                     args.task_thinking_budget, args.reflection_thinking_budget,
-                    args.skip_initial_baseline)
+                    args.skip_initial_baseline,
+                    args.max_metric_calls)
     else:
         parser.print_help()
 

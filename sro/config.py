@@ -34,6 +34,23 @@ DEFAULTS = {
     "REFLECTION_MAX_TOKENS": "2048",
     "TASK_ENABLE_THINKING": "false",
     "REFLECTION_ENABLE_THINKING": "false",
+    # 端点是 vLLM：true 时客户端按 vLLM 协议处理（思考开关走
+    # chat_template_kwargs、思考预算两段式、reasoning 字段重组），
+    # 不再按 base_url 嗅探。false 时维持 auto 嗅探，行为与旧版一致。
+    "TASK_IS_VLLM": "false",
+    "REFLECT_IS_VLLM": "false",
+    # 进程内 vLLM 引擎参数（仅上面开关为 true 时生效）：
+    # 显存占比 0.45——单引擎默认值；task/reflection 是两个不同模型时
+    # 两个引擎各拿这个份额（0.45×2=0.9，同卡放得下）。同机还要跑别的
+    # 进程时调低。上下文 0=用模型 config 默认。
+    "SRO_VLLM_GPU_MEM_UTIL": "0.45",
+    "SRO_VLLM_MAX_MODEL_LEN": "0",
+    # 进程内引擎的量化方式（空=不量化，bf16 原样加载）。可选值：
+    #   bitsandbytes = 加载时在线 4-bit NF4（权重不用预处理，需 pip install bitsandbytes）
+    #   awq / gptq / fp8 = 需要已量化好的权重目录（vLLM 也会从 config 自动识别，
+    #                      显式写可避免识别失败）；fp8 需 Hopper 及以上（A800 不支持）
+    #   awq_marlin / gptq_marlin = 对应 kernel 的加速变体（同样要量化权重）
+    "SRO_VLLM_QUANTIZATION": "",
     # 思考预算（仅 vLLM 端点生效；0=不限制，max_tokens 为总量上限）
     # >0 且 < max_tokens 时走两段式：思考段封顶 budget，超预算注入官方
     # 提前收尾指令强制出答案（Qwen3 budget 机制的客户端实现）
@@ -145,6 +162,11 @@ class Config:
     reflection_max_tokens: int
     task_enable_thinking: bool
     reflection_enable_thinking: bool
+    task_is_vllm: bool
+    reflect_is_vllm: bool
+    sro_vllm_gpu_mem_util: float
+    sro_vllm_max_model_len: int
+    sro_vllm_quantization: str
     task_thinking_budget: int
     reflection_thinking_budget: int
     task_max_context_len: int
@@ -247,6 +269,11 @@ class Config:
             reflection_max_tokens=int(g("REFLECTION_MAX_TOKENS")),
             task_enable_thinking=_parse_bool(g("TASK_ENABLE_THINKING")),
             reflection_enable_thinking=_parse_bool(g("REFLECTION_ENABLE_THINKING")),
+            task_is_vllm=_parse_bool(g("TASK_IS_VLLM")),
+            reflect_is_vllm=_parse_bool(g("REFLECT_IS_VLLM")),
+            sro_vllm_gpu_mem_util=float(g("SRO_VLLM_GPU_MEM_UTIL")),
+            sro_vllm_max_model_len=int(g("SRO_VLLM_MAX_MODEL_LEN")),
+            sro_vllm_quantization=g("SRO_VLLM_QUANTIZATION").strip(),
             task_thinking_budget=int(g("TASK_THINKING_BUDGET")),
             reflection_thinking_budget=int(g("REFLECTION_THINKING_BUDGET")),
             task_max_context_len=int(g("TASK_MAX_CONTEXT_LEN")),

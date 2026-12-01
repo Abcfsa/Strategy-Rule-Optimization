@@ -528,29 +528,54 @@ _reflection_client: Optional[_OpenAIClient] = None
 
 
 def _get_task_client() -> _OpenAIClient:
-    """获取任务模型客户端（使用 OPENAI_BASE_URL / OPENAI_API_KEY）。"""
+    """获取任务模型客户端（使用 OPENAI_BASE_URL / OPENAI_API_KEY）。
+
+    TASK_IS_VLLM=true 时用进程内 vLLM 引擎（sro.vllm_engine，按
+    TASK_MODEL 路径加载，与 reflection 同路径时共享引擎）；
+    false 时走 HTTP 客户端 + auto 嗅探，行为与旧版一致。
+    """
     global _task_client
     if _task_client is None:
         cfg = get_config()
-        _task_client = _OpenAIClient(
-            base_url=cfg.openai_base_url,
-            api_key=cfg.openai_api_key,
-            timeout=cfg.task_timeout,
-        )
+        if cfg.task_is_vllm:
+            from .vllm_engine import get_client
+            _task_client = get_client(
+                cfg.task_model,
+                gpu_memory_utilization=cfg.sro_vllm_gpu_mem_util,
+                max_model_len=cfg.sro_vllm_max_model_len or None,
+                quantization=cfg.sro_vllm_quantization)
+        else:
+            _task_client = _OpenAIClient(
+                base_url=cfg.openai_base_url,
+                api_key=cfg.openai_api_key,
+                timeout=cfg.task_timeout,
+            )
     return _task_client
 
 
 def _get_reflection_client() -> _OpenAIClient:
     """获取反思模型客户端（使用 REFLECTION_BASE_URL / REFLECTION_API_KEY，
-    若未配置则继承任务模型端点）。"""
+    若未配置则继承任务模型端点）。
+
+    REFLECT_IS_VLLM=true 时用进程内 vLLM 引擎（按 REFLECTION_MODEL
+    路径加载，与 task 同路径时共享引擎），同 _get_task_client。
+    """
     global _reflection_client
     if _reflection_client is None:
         cfg = get_config()
-        _reflection_client = _OpenAIClient(
-            base_url=cfg.reflection_base_url,
-            api_key=cfg.reflection_api_key,
-            timeout=cfg.reflection_timeout,
-        )
+        if cfg.reflect_is_vllm:
+            from .vllm_engine import get_client
+            _reflection_client = get_client(
+                cfg.reflection_model,
+                gpu_memory_utilization=cfg.sro_vllm_gpu_mem_util,
+                max_model_len=cfg.sro_vllm_max_model_len or None,
+                quantization=cfg.sro_vllm_quantization)
+        else:
+            _reflection_client = _OpenAIClient(
+                base_url=cfg.reflection_base_url,
+                api_key=cfg.reflection_api_key,
+                timeout=cfg.reflection_timeout,
+            )
     return _reflection_client
 
 
