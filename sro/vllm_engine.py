@@ -37,6 +37,13 @@ def get_engine(model_path: str, *, gpu_memory_utilization: float,
     key = (canonical_model_key(model_path), quantization)
     if key in _ENGINES:
         return _ENGINES[key]
+    # FlashInfer 采样器的 JIT 编译需要新 nvcc；系统 nvcc 太旧时预热即
+    # 失败（nvcc fatal: Unknown option '--compress-mode=size'，真机
+    # 26.11.30 与 26.12.02 两次同根因）。vllm serve 子进程由
+    # serving.serve_environment 注入该变量；进程内引擎在主进程建，
+    # 这里同样兜底（用户显式设过的以用户为准）。须在 import vllm 前设。
+    import os
+    os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
     try:
         from vllm import LLM
     except ImportError as e:

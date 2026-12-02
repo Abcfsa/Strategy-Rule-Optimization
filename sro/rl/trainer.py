@@ -293,6 +293,11 @@ def train(model_path: str, rows: list[dict], reward_func,
         raise ValueError(
             "train: rows is empty; GRPO needs at least one training prompt "
             "(check the train split / quotas)")
+    # colocate 的 vLLM 引擎在主进程里建：FlashInfer 采样器的 JIT 需要
+    # 新 nvcc，系统 nvcc 旧时预热即失败（--compress-mode=size）。与
+    # serving.serve_environment / vllm_engine.get_engine 同一兜底，
+    # 用户显式设过的以用户为准。须在 import trl（进而 vllm）之前设。
+    os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
     import trl
 
     # 版本不对就直接停下并说明原因：更旧的 TRL 连下面的参数都收不下，
