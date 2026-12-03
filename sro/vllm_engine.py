@@ -8,11 +8,8 @@
 模块级导入只有标准库；vllm 在 get_engine 函数体内导入——开关全 false
 的进程不 import vllm（与 sro.rl 的重依赖约定一致）。
 
-已知未完成（见 memory sro-vllm-only-match-chain）：
-  - thinking_budget > 0 的两段式预算未实现：本客户端打 [WARN] 后按
-    预算 0 处理（思考+答案总量仍受 max_tokens 封顶）。
-  - 同模型判定按字符串相等：同一权重的 HF id 与本地快照路径会被当成
-    两个模型。约定 TASK_MODEL / REFLECTION_MODEL 写同一个字符串。
+思考预算：enable_thinking 且 0 < thinking_budget < max_tokens 时走
+两段式（_chat_budget），与 HTTP 路径的 _chat_vllm_budget 同语义。
 """
 from __future__ import annotations
 
@@ -84,7 +81,6 @@ class VllmInProcessClient:
     def __init__(self, engine, model_path: str) -> None:
         self._engine = engine
         self._model_path = model_path
-        self._budget_warned = False
 
     def chat(self, model: str, system: str, user: str, *,
              temperature: float, max_tokens: int,
@@ -92,19 +88,55 @@ class VllmInProcessClient:
              max_context_len: int = 0, extra_params: str = "",
              timeout: float = None) -> str:
         from vllm import SamplingParams
-        if thinking_budget > 0 and not self._budget_warned:
-            print("[WARN] in-process vLLM client does not implement the "
-                  "two-pass thinking budget yet; thinking_budget="
-                  f"{thinking_budget} ignored (total output still capped "
-                  "by max_tokens)")
-            self._budget_warned = True
-        sp = SamplingParams(temperature=temperature, max_tokens=max_tokens)
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": user}]
+        if enable_thinking and 0 < thinking_budget < max_tokens:
+            return self._chat_budget(messages, temperature, max_tokens,
+                                     thinking_budget)
+        sp = SamplingParams(temperature=temperature, max_tokens=max_tokens)
         outs = self._engine.chat(
             messages, sampling_params=sp, use_tqdm=False,
             chat_template_kwargs={"enable_thinking": bool(enable_thinking)})
         return outs[0].outputs[0].text
+
+    def _chat_budget(self, messages: list, temperature: float,
+                     total: int, budget: int) -> str:
+        """两段式思考预算（与 _OpenAIClient._chat_vllm_budget 同语义）。
+
+        第一段 max_tokens=budget 只给思考空间；自然收尾（finish!=length）
+        直接返回。超预算则第二段 continue_final_message 从 assistant
+        前缀续写：已有思考 + Qwen3 官方收尾指令 + </think> 闭合，模型
+        跳过思考直接产答案，答案空间 = max(256, total - budget) 有保证。
+
+        离线引擎没有 reasoning parser，思考留在输出文本的 <think> 段里；
+        前缀的换行归一化与 HTTP 路径相同（Qwen3 模板渲染会去掉 think
+        段首尾换行，continue_final_message 校验要求前缀原样出现在渲染
+        结果里）。
+        """
+        from vllm import SamplingParams
+        from .llm import _OpenAIClient
+        sp1 = SamplingParams(temperature=temperature, max_tokens=budget)
+        out1 = self._engine.chat(
+            messages, sampling_params=sp1, use_tqdm=False,
+            chat_template_kwargs={"enable_thinking": True})[0].outputs[0]
+        text1 = out1.text
+        if getattr(out1, "finish_reason", None) != "length":
+            return text1                     # 思考自然收尾（或答案已出）
+        # 超预算：取 <think> 段（</think> 已出现时丢弃其后的半截答案，
+        # 与 HTTP 路径一致——答案由第二段重新生成）
+        body = text1.split("<think>", 1)[-1]
+        thinking = body.split("</think>", 1)[0]
+        hint = _OpenAIClient._QWEN3_BUDGET_HINT
+        norm = (thinking.strip("\n") + "\n" + hint).strip("\n")
+        prefix = "<think>\n" + norm + "\n</think>\n\n"
+        msgs2 = messages + [{"role": "assistant", "content": prefix}]
+        sp2 = SamplingParams(temperature=temperature,
+                             max_tokens=max(256, total - budget))
+        out2 = self._engine.chat(
+            msgs2, sampling_params=sp2, use_tqdm=False,
+            continue_final_message=True, add_generation_prompt=False,
+            chat_template_kwargs={"enable_thinking": False})[0].outputs[0]
+        return prefix + out2.text
 
 
 def get_client(model_path: str, *, gpu_memory_utilization: float,

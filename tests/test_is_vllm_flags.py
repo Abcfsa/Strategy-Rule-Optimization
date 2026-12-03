@@ -145,16 +145,80 @@ L._task_client = None
 tc_bf16 = L._get_task_client()
 check("bf16 reuses first engine", tc_bf16 is tc, True)
 
-# 思考预算 >0：告警一次并按 0 处理（两段式未实现）
-import contextlib
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    tc.chat("m", "s", "u", temperature=0.0, max_tokens=128,
-            enable_thinking=True, thinking_budget=64)
-    tc.chat("m", "s", "u", temperature=0.0, max_tokens=128,
-            enable_thinking=True, thinking_budget=64)
-check("budget warn once", buf.getvalue().count("[WARN]"), 1)
-check("budget warn text", "two-pass thinking budget" in buf.getvalue(), True)
+# 思考预算两段式：第一段 budget 封顶；finish=length 时第二段
+# continue_final_message 续写，前缀含官方收尾指令与 </think> 闭合
+class BudgetLLM:
+    def __init__(self, **kw):
+        self.calls = []
+        built.append(self)
+
+    def chat(self, messages, sampling_params=None, use_tqdm=False,
+             chat_template_kwargs=None, continue_final_message=False,
+             add_generation_prompt=True):
+        self.calls.append({"messages": messages, "sp": sampling_params,
+                           "ctk": chat_template_kwargs,
+                           "cfm": continue_final_message,
+                           "agp": add_generation_prompt})
+        if len(self.calls) == 1:
+            # 第一段：超预算（finish=length），思考未闭合
+            return [type("R", (), {"outputs": [type("O", (), {
+                "text": "<think>\nlet me compute 2+2",
+                "finish_reason": "length"})()]})()]
+        return [type("R", (), {"outputs": [type("O", (), {
+            "text": "Answer: 4", "finish_reason": "stop"})()]})()]
+
+
+fake_vllm.LLM = BudgetLLM
+VE.shutdown_engines()
+L._task_client = None
+tb = L._get_task_client()
+out = tb.chat("m", "s", "u", temperature=0.0, max_tokens=128,
+              enable_thinking=True, thinking_budget=64)
+eng_b = built[-1]
+check("budget two calls", len(eng_b.calls), 2)
+check("pass1 max_tokens", eng_b.calls[0]["sp"].kw["max_tokens"], 64)
+check("pass1 thinking on", eng_b.calls[0]["ctk"], {"enable_thinking": True})
+c2 = eng_b.calls[1]
+check("pass2 continue_final_message", c2["cfm"], True)
+check("pass2 no generation prompt", c2["agp"], False)
+check("pass2 thinking off", c2["ctk"], {"enable_thinking": False})
+check("pass2 answer space", c2["sp"].kw["max_tokens"], 256)  # max(256, 128-64)，与 HTTP 路径同
+prefix = c2["messages"][-1]["content"]
+check("prefix has hint", "Considering the limited time" in prefix, True)
+check("prefix closed", prefix.endswith("</think>\n\n"), True)
+check("prefix keeps thinking", "let me compute 2+2" in prefix, True)
+check("final text", out, prefix + "Answer: 4")
+
+# 第一段自然收尾（finish=stop）：只调一次，原样返回
+class StopLLM(BudgetLLM):
+    def chat(self, messages, sampling_params=None, use_tqdm=False,
+             chat_template_kwargs=None, continue_final_message=False,
+             add_generation_prompt=True):
+        self.calls.append({})
+        return [type("R", (), {"outputs": [type("O", (), {
+            "text": "<think>\ndone\n</think>\n\nAnswer: 4",
+            "finish_reason": "stop"})()]})()]
+
+
+fake_vllm.LLM = StopLLM
+VE.shutdown_engines()
+L._task_client = None
+ts = L._get_task_client()
+out_s = ts.chat("m", "s", "u", temperature=0.0, max_tokens=128,
+                enable_thinking=True, thinking_budget=64)
+check("natural stop one call", len(built[-1].calls), 1)
+check("natural stop passthrough", out_s, "<think>\ndone\n</think>\n\nAnswer: 4")
+
+# budget >= max_tokens 或关思考：不走两段式
+fake_vllm.LLM = StopLLM
+VE.shutdown_engines()
+L._task_client = None
+tn = L._get_task_client()
+tn.chat("m", "s", "u", temperature=0.0, max_tokens=64,
+        enable_thinking=True, thinking_budget=64)
+check("budget==max single pass", len(built[-1].calls), 1)
+check("single pass full tokens",
+      built[-1].calls[0] == {}, True)   # StopLLM 记空 dict；走的是普通 chat 分支
 
 # false → HTTP auto 嗅探（pin_env 的 base_url 是 api.openai.com → other）
 cfg.task_is_vllm = cfg.reflect_is_vllm = False
