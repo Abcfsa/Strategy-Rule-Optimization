@@ -163,30 +163,55 @@ def _load_gsm8k(n_train: int, n_val: int, n_test: int, seed: int):
     return train, val, test
 
 
-def _math_items(json_dir: Path) -> list[TrainSample]:
-    """读 MATH JSON 目录为 TrainSample 列表（答案取 solution 的 \\boxed{}）。"""
+def _math_items(json_dir: Path, min_level: int = 0) -> list[TrainSample]:
+    """读 MATH JSON 目录为 TrainSample 列表（答案取 solution 的 \\boxed{}）。
+
+    min_level > 0 时先按官方难度级筛选（level 字段形如 "Level 3"），
+    只保留 level >= min_level 的题；min_level=0 不筛选，行为与旧版一致。
+    筛选在划分之前做（调用方拿到的已是筛后池）。level 缺失或不是
+    "Level N"（1-5）写法时：开启筛选则跳过该题并计数告警，不筛选则照收。
+    """
     items: list[TrainSample] = []
+    skipped = 0
     for jsonf in json_dir.rglob("*.json"):
         with open(jsonf, encoding="utf-8") as f:
             obj = json.load(f)
         ans = extract_boxed(obj.get("solution", ""))
         if not ans:
             continue
+        if min_level > 0:
+            m = re.fullmatch(r"Level\s+([1-5])", str(obj.get("level", "")).strip())
+            if m is None:
+                skipped += 1
+                continue
+            if int(m.group(1)) < min_level:
+                continue
         items.append(TrainSample(problem=obj["problem"], answer=ans, answer_type="numeric"))
+    if skipped:
+        print(f"[WARN] MATH {json_dir}: {skipped} items skipped "
+              f"(missing/unparsable level field, MATH_MIN_LEVEL={min_level})")
     return items
 
 
-def _load_math(n_train: int, n_val: int, n_test: int, seed: int):
-    """MATH：train/val 从官方 train 目录切；test 从官方 test 目录取。"""
+def _load_math(n_train: int, n_val: int, n_test: int, seed: int,
+               min_level: int = 0):
+    """MATH：train/val 从官方 train 目录切；test 从官方 test 目录取。
+
+    min_level（MATH_MIN_LEVEL / --math-min-level）> 0 时三集的源池都先按
+    难度筛选再划分/抽取；=0 时与旧版逐项一致。
+    """
     d = _data_dir("math")
-    train_items = _math_items(d / "train")
+    train_items = _math_items(d / "train", min_level)
+    if min_level > 0 and not train_items:
+        raise ValueError(
+            f"MATH: no training items with level >= {min_level} under {d / 'train'}")
     train, val, _ = _shuffle_split3(train_items, n_train, n_val, 0, seed)
     test: list[TrainSample] = []
     if n_test > 0:
         test_dir = d / "test"
         if not test_dir.is_dir():
             raise FileNotFoundError(f"MATH test dir not found: {test_dir}")
-        test = _take_first(_math_items(test_dir), n_test, seed)
+        test = _take_first(_math_items(test_dir, min_level), n_test, seed)
     return train, val, test
 
 
@@ -577,7 +602,19 @@ GEPA_SPLIT_SEED = 0  # GEPA 固定划分 seed
 
 def _load_single(dataset: str, n_train: int, n_val: int, n_test: int,
                  seed: int, gepa_split: bool):
-    """单数据集加载（原 load 主体），返回未打标签的 (train, val, test)。"""
+    """单数据集加载（原 load 主体），返回未打标签的 (train, val, test)。
+
+    math（不含 math500）额外带 MATH_MIN_LEVEL：从配置单例读（CLI 覆盖
+    已由 main 写回单例），先筛池再划分；其余 loader 签名不变。
+    """
+    if dataset == "math":
+        min_level = get_config().math_min_level
+        if gepa_split:
+            nt, nv, nte = GEPA_SPLIT_SIZES[dataset]
+            return _LOADERS[dataset](nt, nv, nte, GEPA_SPLIT_SEED,
+                                     min_level=min_level)
+        return _LOADERS[dataset](n_train, n_val, n_test, seed,
+                                 min_level=min_level)
     if gepa_split:
         if dataset == "aime":
             return _LOADERS[dataset](0, 0, 0, GEPA_SPLIT_SEED, gepa_split=True)
