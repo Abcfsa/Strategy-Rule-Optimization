@@ -314,12 +314,31 @@ def _load_aime(n_train: int, n_val: int, n_test: int, seed: int,
     return train, val, test
 
 
+def _hotpotqa_problem(item: dict) -> str:
+    """题目 + 原生 context 十段文档（distractor 阅读理解设置）。
+
+    26.12.05 修复：旧版只取 question，丢掉 context（答案依据所在的
+    参考文档），模型被迫闭卷作答——seed=42 的 300 题切片里 250 题的
+    答案只出现在 context 中（tests/test_hotpotqa_loading.py）。
+    现在把全部 10 段（2 段含依据 + 8 段干扰）按原始顺序拼进 problem，
+    与官方 distractor 设置一致；段落顺序不打乱（打乱会改变干扰结构）。
+    supporting_facts 不注入（那是答案位置标注，注入即泄题）。
+    """
+    parts = ["Context:"]
+    for title, sentences in item.get("context", []):
+        parts.append(f"{title}: " + " ".join(sentences))
+    parts.append("")
+    parts.append("Question: " + item["question"])
+    return "\n".join(parts)
+
+
 def _load_hotpotqa(n_train: int, n_val: int, n_test: int, seed: int):
     """HotpotQA：train 文件做 train 池，dev 文件做 val+test 池。
 
     与其他数据集不同：HotpotQA 用原生 train/dev 划分，不混合 shuffle。
     dev（7,405 题）shuffle(seed) 后前 n_val 做 val、随后 n_test 做 test
     （GEPA 协议 150/300/300 即 train 文件取 150、dev 切 300+300）。
+    problem 含原生 context 十段文档（_hotpotqa_problem，distractor 设置）。
     """
     d = _data_dir("hotpotqa")
     train_path = d / "hotpot_train_v1.1.json"
@@ -328,7 +347,7 @@ def _load_hotpotqa(n_train: int, n_val: int, n_test: int, seed: int):
     def _read_all(path):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return [TrainSample(problem=item["question"], answer=item["answer"],
+        return [TrainSample(problem=_hotpotqa_problem(item), answer=item["answer"],
                             answer_type="freeform")
                 for item in data]
 
