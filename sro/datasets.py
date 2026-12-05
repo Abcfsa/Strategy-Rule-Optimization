@@ -348,7 +348,7 @@ def _load_hotpotqa(n_train: int, n_val: int, n_test: int, seed: int):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         return [TrainSample(problem=_hotpotqa_problem(item), answer=item["answer"],
-                            answer_type="freeform")
+                            answer_type="freeform", query=item["question"])
                 for item in data]
 
     train_items = _read_all(train_path)

@@ -37,11 +37,12 @@ class Trace:
     是 ReflectionLM 反思的输入。
     """
 
-    problem: str                          # 输入题目
+    problem: str                          # 输入题目（HotpotQA 含十段 context）
     trajectory: str                       # 运行轨迹（思维链全文）
     result: Result                         # 最终结果
     context: dict[str, Any] = field(default_factory=dict)  # 当次附加上下文
     run_id: str = ""                      # 运行标识，便于追踪
+    query: str = ""                       # 检索/反思摘要用短文本；空=用 problem
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -96,6 +97,10 @@ class TrainSample:
     answer: str
     answer_type: str = "exact"
     dataset: str = ""                     # 来源数据集标签（混合数据集按题分派判分/格式用）
+    query: str = ""                       # 检索/摘要用短文本；空=用 problem。
+                                          # HotpotQA 的 problem 含十段 context（~5.7KB），
+                                          # 检索嵌入与反思摘要若用全文会被文档淹没，
+                                          # loader 把纯问题放这里（见 datasets._hotpotqa_problem）
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +859,7 @@ class TaskLM:
         gold_answer: Optional[str] = None,
         answer_type: Optional[str] = None,
         sample_dataset: str = "",
+        query: str = "",
     ) -> Trace:
         """在策略 + 检索到的短期规律下执行题目。
 
@@ -889,7 +895,8 @@ class TaskLM:
             ctx["containment_correct"] = bool(
                 hotpotqa_containment_match(answer, gold_answer or ""))
         return Trace(problem=problem, trajectory=raw,
-                     result=Result(answer=answer, correct=correct), context=ctx)
+                     result=Result(answer=answer, correct=correct), context=ctx,
+                     query=query)
 
     def _assemble_system_prompt(self, few_shot: str,
                                 fmt: Optional[str] = None) -> str:
@@ -1380,7 +1387,7 @@ class ReflectionLM:
             entry = (
                 f"--- Example {i+1} [{status}]"
                 f"{f'  Error type: {error_type}' if error_type else ''}\n"
-                f"Problem: {t.problem}\n"
+                f"Problem: {t.query or t.problem}\n"
                 f"Model's full reasoning:\n{t.trajectory}\n"
                 f"Model's answer: {t.result.answer}\n"
                 f"Correct answer: {t.context.get('gold_answer', 'N/A')}\n"
@@ -1488,14 +1495,14 @@ class ReflectionLM:
             # 短期规律：让 LLM 从错题/对题中提炼要点
             for t in wrong[:3]:
                 sys = "You are an experience distillation assistant. Extract one reusable pitfall-avoidance lesson from this failed trajectory (one sentence)."
-                usr = f"Problem:\n{t.problem}\nWrong answer:\n{t.result.answer}\nTrajectory excerpt:\n{t.trajectory[:200]}{pattern_note}"
+                usr = f"Problem:\n{t.query or t.problem}\nWrong answer:\n{t.result.answer}\nTrajectory excerpt:\n{t.trajectory[:200]}{pattern_note}"
                 text = self._call_llm(sys, usr)
                 p = Example(text=text, source_run_id=t.run_id, polarity=-1)
                 p.embedding = self.embedder.embed(text)
                 patterns.append(p)
             for t in correct[:3]:
                 sys = "You are an experience distillation assistant. Extract one reusable effective practice from this correct trajectory (one sentence)."
-                usr = f"Problem:\n{t.problem}\nTrajectory excerpt:\n{t.trajectory[:200]}{pattern_note}"
+                usr = f"Problem:\n{t.query or t.problem}\nTrajectory excerpt:\n{t.trajectory[:200]}{pattern_note}"
                 text = self._call_llm(sys, usr)
                 p = Example(text=text, source_run_id=t.run_id, polarity=+1)
                 p.embedding = self.embedder.embed(text)
@@ -1508,7 +1515,7 @@ class ReflectionLM:
             # 占位逻辑（无 key）
             for t in wrong[:3]:
                 p = Example(
-                    text=f"Common mistake on problems like '{t.problem[:20]}': {t.result.answer[:30]}",
+                    text=f"Common mistake on problems like '{(t.query or t.problem)[:20]}': {t.result.answer[:30]}",
                     source_run_id=t.run_id, polarity=-1,
                 )
                 p.embedding = self.embedder.embed(p.text)
@@ -1572,7 +1579,7 @@ class ReflectionLM:
                         "reasoning with the correct answer, locate the FIRST erroneous step, "
                         "and state a correction rule that prevents this error class "
                         "(one or two sentences).")
-                usr1 = (f"Problem:\n{t.problem}\n"
+                usr1 = (f"Problem:\n{t.query or t.problem}\n"
                         f"Model's answer: {t.result.answer}\n"
                         f"Correct answer: {gold}\n"
                         f"Full reasoning:\n{t.trajectory[:2000]}{pattern_note}")
@@ -1580,7 +1587,7 @@ class ReflectionLM:
                 # 角度2：避坑教训（与 basic 同角度，但轨迹更长）
                 sys2 = ("You are an experience distillation assistant. Extract one reusable "
                         "pitfall-avoidance lesson from this failed trajectory (one sentence).")
-                usr2 = (f"Problem:\n{t.problem}\nWrong answer:\n{t.result.answer}\n"
+                usr2 = (f"Problem:\n{t.query or t.problem}\nWrong answer:\n{t.result.answer}\n"
                         f"Trajectory excerpt:\n{t.trajectory[:2000]}{pattern_note}")
                 _add(self._call_llm(sys2, usr2), t.run_id, -1)
 
@@ -1589,7 +1596,7 @@ class ReflectionLM:
                 # 角度1：有效做法
                 sys3 = ("You are an experience distillation assistant. Extract one reusable "
                         "effective practice from this correct trajectory (one sentence).")
-                usr3 = (f"Problem:\n{t.problem}\n"
+                usr3 = (f"Problem:\n{t.query or t.problem}\n"
                         f"Trajectory excerpt:\n{t.trajectory[:2000]}{pattern_note}")
                 _add(self._call_llm(sys3, usr3), t.run_id, +1)
                 # 角度2：触发规则（题目特征 → 技巧）
@@ -1598,7 +1605,7 @@ class ReflectionLM:
                         "'When a problem has feature X, use technique Y.' "
                         "Keep it to one sentence and make the feature X concrete "
                         "(problem-type keywords, given conditions, or structure).")
-                usr4 = (f"Problem:\n{t.problem}\n"
+                usr4 = (f"Problem:\n{t.query or t.problem}\n"
                         f"Trajectory excerpt:\n{t.trajectory[:2000]}{pattern_note}")
                 _add(self._call_llm(sys4, usr4), t.run_id, +1)
 
@@ -1608,7 +1615,7 @@ class ReflectionLM:
                 for i, t in enumerate(wrong[:cap], 1):
                     gold = t.context.get("gold_answer", "N/A")
                     digest_lines.append(
-                        f"[{i}] Problem: {t.problem[:150]}\n"
+                        f"[{i}] Problem: {(t.query or t.problem)[:150]}\n"
                         f"    Model answer: {t.result.answer} | Correct: {gold}")
                 digest = "\n".join(digest_lines)
                 sys5 = ("You are an error-pattern analyst. Cluster the following failed "
@@ -1631,13 +1638,13 @@ class ReflectionLM:
         else:
             # 占位逻辑（无 key）：模拟 rich 的产量结构
             for t in wrong[:cap]:
-                _add(f"Error localization on '{t.problem[:30]}': "
+                _add(f"Error localization on '{(t.query or t.problem)[:30]}': "
                      f"got {t.result.answer[:20]}", t.run_id, -1)
-                _add(f"Common mistake on problems like '{t.problem[:20]}': "
+                _add(f"Common mistake on problems like '{(t.query or t.problem)[:20]}': "
                      f"{t.result.answer[:30]}", t.run_id, -1)
             for t in correct[:cap]:
                 _add(f"Effective practice: {t.trajectory[:60]}", t.run_id, +1)
-                _add(f"When a problem resembles '{t.problem[:30]}', "
+                _add(f"When a problem resembles '{(t.query or t.problem)[:30]}', "
                      f"apply the approach used here", t.run_id, +1)
             if len(wrong) >= 2:
                 _add(f"Problems involving this batch share failure mode "

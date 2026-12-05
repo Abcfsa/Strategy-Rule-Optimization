@@ -260,7 +260,8 @@ class SROEngine:
                 ctx_examples = []
                 if self.train_retrieve_ctx:
                     ctx_examples = self.kb.retrieve(
-                        sample.problem, k=self.top_k, threshold=self.match_threshold
+                        sample.query or sample.problem,
+                        k=self.top_k, threshold=self.match_threshold
                     )
                 trace = self.task_lm.run(
                     sample.problem,
@@ -268,6 +269,7 @@ class SROEngine:
                     gold_answer=sample.answer,
                     answer_type=sample.answer_type,
                     sample_dataset=sample.dataset,
+                    query=sample.query,
                 )
                 traces.append(trace)
 
@@ -338,6 +340,7 @@ class SROEngine:
                     gold_answer=s.answer,
                     answer_type=s.answer_type,
                     sample_dataset=s.dataset,
+                    query=s.query,
                 )
                 for s in eval_subset
             ]
@@ -368,7 +371,8 @@ class SROEngine:
             ctx_examples = []
             if self.train_retrieve_ctx:
                 ctx_examples = self.kb.retrieve(
-                    sample.problem, k=self.top_k, threshold=self.match_threshold
+                    sample.query or sample.problem,
+                    k=self.top_k, threshold=self.match_threshold
                 )
             trace = self.task_lm.run(
                 sample.problem,
@@ -376,6 +380,7 @@ class SROEngine:
                 gold_answer=sample.answer,
                 answer_type=sample.answer_type,
                 sample_dataset=sample.dataset,
+                query=sample.query,
             )
             # inject gold_answer into context for reflect_gepa diagnostic feedback
             trace.context["gold_answer"] = sample.answer
@@ -396,6 +401,7 @@ class SROEngine:
                 gold_answer=sample.answer,
                 answer_type=sample.answer_type,
                 sample_dataset=sample.dataset,
+                query=sample.query,
             )
             scores.append(1.0 if trace.result.correct else 0.0)
         self.task_lm.update_strategy(original)
@@ -824,7 +830,7 @@ class SROEngine:
                 trace = self.task_lm.run(
                     sample.problem, gold_answer=sample.answer,
                     answer_type=sample.answer_type,
-                    sample_dataset=sample.dataset)
+                    sample_dataset=sample.dataset, query=sample.query)
                 ok = trace.result.correct
                 correct += ok
                 row = {
@@ -862,7 +868,7 @@ class SROEngine:
             trace = self.task_lm.run(
                 sample.problem, gold_answer=sample.answer,
                 answer_type=sample.answer_type,
-                sample_dataset=sample.dataset)
+                sample_dataset=sample.dataset, query=sample.query)
             ok = trace.result.correct
             correct += ok
             row = {
@@ -929,15 +935,18 @@ class SROEngine:
         """
         sd = sample.dataset if sample is not None else ""
         at = sample.answer_type if sample is not None else None
+        # 检索/匹配用短文本（HotpotQA 的 problem 含十段文档，全文嵌入
+        # 会被文档内容淹没）；作答仍用完整 problem
+        match_text = (sample.query or question) if sample is not None else question
         # ---- 匹配机制：按 test_match_method 分发（none=不注入）----
         if self.test_match_method == "llm":
-            hits = self._llm_match(question)
+            hits = self._llm_match(match_text)
         elif self.test_match_method == "random":
-            hits = self._random_match(question)
+            hits = self._random_match(match_text)
         elif self.test_match_method == "none":
             hits = []
         else:
-            hits = self.kb.retrieve(question, k=self.top_k,
+            hits = self.kb.retrieve(match_text, k=self.top_k,
                                     threshold=self.match_threshold)
         hit = bool(hits)
 
@@ -947,7 +956,8 @@ class SROEngine:
         if hit:
             # ===== 命中分支：例子 + 长期策略 → TaskLM =====
             trace = self.task_lm.run(question, context_examples=hits,
-                                     answer_type=at, sample_dataset=sd)
+                                     answer_type=at, sample_dataset=sd,
+                                     query=sample.query if sample is not None else "")
             answer = trace.result.answer
             meta["dynamic_added"] = False
             if verbose:
@@ -959,7 +969,8 @@ class SROEngine:
         else:
             # ===== 不匹配且关闭动态学习：直接用长期策略硬答 =====
             trace = self.task_lm.run(question, context_examples=[],
-                                     answer_type=at, sample_dataset=sd)
+                                     answer_type=at, sample_dataset=sd,
+                                     query=sample.query if sample is not None else "")
             answer = trace.result.answer
             meta["dynamic_added"] = False
             if verbose:
@@ -980,7 +991,8 @@ class SROEngine:
         默认不永久入库（drop_tentative 会在 inference 末尾清掉）。
         """
         # 1) ReflectionLM 从该问题临时归纳一条规律
-        new_pattern = self.reflection_lm.extract_pattern_from_question(question)
+        new_pattern = self.reflection_lm.extract_pattern_from_question(
+            (sample.query or question) if sample is not None else question)
 
         # 2) 临时入库（permanent=False，不污染长期规律池）
         self.kb.tentative_add(new_pattern)
@@ -989,14 +1001,16 @@ class SROEngine:
         if verbose:
             print("[MISS] dynamic learning triggered: induce temporary pattern -> second-round attempt")
         if self.test_match_method != "none":
-            hits = self.kb.retrieve(question, k=self.top_k,
-                                   threshold=0.0)  # 临时放宽，确保取到刚加的
+            hits = self.kb.retrieve(
+                (sample.query or question) if sample is not None else question,
+                k=self.top_k, threshold=0.0)  # 临时放宽，确保取到刚加的
         else:
             hits = []  # none 模式：规律照归纳入 KB，但不注入 context
         trace = self.task_lm.run(
             question, context_examples=hits,
             answer_type=sample.answer_type if sample is not None else None,
-            sample_dataset=sample.dataset if sample is not None else "")
+            sample_dataset=sample.dataset if sample is not None else "",
+            query=sample.query if sample is not None else "")
 
         meta["dynamic_added"] = True
         meta["tentative_pattern"] = new_pattern.text[:40]
