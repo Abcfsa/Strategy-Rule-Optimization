@@ -438,6 +438,9 @@ def run_dataset(
                 f"(comma quotas like '50,30' are only valid for mixed 'a+b' datasets)")
         if min(n_train, n_val, n_test) < 0:
             raise ValueError("n_train/n_val/n_test must be non-negative")
+    if cfg.math_min_level > 0 and "math" in dataset.split("+"):
+        print(f"  [MATH] filtering pools to level >= {cfg.math_min_level} "
+              f"before splitting (--math-min-level / MATH_MIN_LEVEL)")
     train, val, test = load(dataset, n_train=n_train, n_val=n_val,
                             n_test=n_test, seed=seed, gepa_split=gepa_split)
     print(f"  train: {len(train)} samples | val: {len(val)} samples"
@@ -552,6 +555,12 @@ def build_parser(cfg) -> argparse.ArgumentParser:
     parser.add_argument("--n-test", type=str, default=str(cfg.n_test),
                         help=f"test samples: integer or 'a,b' (same semantics as --n-train); "
                              f"ignored when --gepa-split (default from .env: {cfg.n_test})")
+    parser.add_argument("--math-min-level", type=int, default=None,
+                        help="MATH only (not math500): minimum difficulty level "
+                             "1-5; pools are filtered BEFORE splitting (train/val/"
+                             "test all filtered; also applies under --gepa-split). "
+                             "0=no filtering (default from .env: MATH_MIN_LEVEL="
+                             f"{cfg.math_min_level})")
     parser.add_argument("--n-iters", type=int, default=cfg.n_iters,
                         help=f"number of training iterations (default from .env: {cfg.n_iters})")
     parser.add_argument("--seed", type=int, default=cfg.seed,
@@ -767,11 +776,22 @@ def _apply_rl_overrides(cfg, args) -> None:
             setattr(cfg, name, value)
 
 
+def _apply_dataset_overrides(cfg, args) -> None:
+    """CLI 显式给出的数据集侧参数写回配置单例（datasets.load 从单例读）。
+
+    --math-min-level：None=未给，沿用 .env；给出时先校验 0-5。
+    """
+    if args.math_min_level is not None:
+        from sro.config import _parse_math_min_level
+        cfg.math_min_level = _parse_math_min_level(str(args.math_min_level))
+
+
 def main() -> None:
     cfg = get_config()
     parser = build_parser(cfg)
     args = parser.parse_args()
     _apply_rl_overrides(cfg, args)
+    _apply_dataset_overrides(cfg, args)
 
     if args.demo:
         demo()

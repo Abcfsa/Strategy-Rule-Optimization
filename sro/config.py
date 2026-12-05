@@ -105,6 +105,9 @@ DEFAULTS = {
     "TOP_K": "3",
     "GSM8K_PATH": "",
     "MATH_PATH": "",
+    # MATH（不含 MATH-500）最低难度：0=不筛选；1-5=只保留 level >= 该值的题，
+    # 先筛池再划分（train/val/test 三集都筛），--gepa-split 下同样生效
+    "MATH_MIN_LEVEL": "0",
     "MATH500_PATH": "",
     "HOTPOTQA_PATH": "",
     "AIME_PATH": "",
@@ -135,6 +138,19 @@ DEFAULTS = {
 def _parse_bool(s: str) -> bool:
     """宽松布尔解析：1/true/yes/on → True，其余 False。"""
     return str(s).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_math_min_level(s: str) -> int:
+    """MATH_MIN_LEVEL：0（不筛选）或 1-5（MATH 官方难度级）。非法即 ValueError。"""
+    try:
+        v = int(str(s).strip())
+    except ValueError:
+        raise ValueError(
+            f"MATH_MIN_LEVEL: must be an integer 0-5 (got {s!r})") from None
+    if not 0 <= v <= 5:
+        raise ValueError(
+            f"MATH_MIN_LEVEL: must be in 0-5, 0=no filtering (got {v})")
+    return v
 
 
 def _parse_grpo_overrides(s: str) -> dict:
@@ -211,6 +227,7 @@ class Config:
     top_k: int
     gsm8k_path: str = ""
     math_path: str = ""
+    math_min_level: int = 0     # MATH（不含 math500）最低难度，0=不筛选
     math500_path: str = ""
     hotpotqa_path: str = ""
     aime_path: str = ""
@@ -311,6 +328,7 @@ class Config:
             top_k=int(g("TOP_K")),
             gsm8k_path=g("GSM8K_PATH"),
             math_path=g("MATH_PATH"),
+            math_min_level=_parse_math_min_level(g("MATH_MIN_LEVEL")),
             math500_path=g("MATH500_PATH"),
             hotpotqa_path=g("HOTPOTQA_PATH"),
             aime_path=g("AIME_PATH"),
