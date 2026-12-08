@@ -59,6 +59,7 @@ def _save_outputs(
     empty_strategy: list[dict] | None = None,
     rl_block: dict | None = None,
     mode_results: dict[str, list[dict]] | None = None,
+    only_pattern_results: dict[str, list[dict]] | None = None,
 ) -> None:
     """Save run artifacts to out_dir (mirrors gepa_aime_v3 multi-file output).
 
@@ -68,6 +69,9 @@ def _save_outputs(
     mode_results: 匹配链逐模式逐题结果（off 模式）。多于一个模式时每个
     模式另写 val_results_<mode>.json，summary 加 match_modes 块；
     val_results.json 始终存第一个模式（兼容旧分析脚本）。
+    only_pattern_results: Phase 2c 逐模式逐题结果（--only-pattern-rerun）：
+    还原训练前 prompt、只用 pattern。每模式写 val_only_pattern_<mode>.json，
+    summary 加 only_pattern_rerun 块与 pattern_only_gain（2c − Phase 0）。
     empty_strategy / rl_block: rl_only 模式的空策略对照逐题结果与 rl 汇总块。
     rl_block 非 None 时才写 summary 的 rl / empty_strategy 键与明细文件；
     为 None（RL_MODE=off）时输出与旧版完全一致。
@@ -136,6 +140,24 @@ def _save_outputs(
                              if rows else 0.0)}
             for m, rows in mode_results.items()
         }
+    # Phase 2c 汇总（--only-pattern-rerun）：还原训练前 prompt、只用 pattern
+    if only_pattern_results:
+        def _op_block(rows):
+            c = sum(1 for r in rows if r["correct"])
+            return {"correct": c, "total": len(rows),
+                    "accuracy": c / len(rows) if rows else 0.0}
+        summary["only_pattern_rerun"] = {
+            m: _op_block(rows) for m, rows in only_pattern_results.items()}
+        # 规律积累净贡献 = 2c − Phase 0（同 prompt、有无 pattern 之差）；
+        # Phase 0 被跳过时记 None
+        if initial_baseline:
+            base_acc = (sum(1 for r in initial_baseline if r["correct"])
+                        / len(initial_baseline))
+            summary["pattern_only_gain"] = {
+                m: _op_block(rows)["accuracy"] - base_acc
+                for m, rows in only_pattern_results.items()}
+        else:
+            summary["pattern_only_gain"] = None
     # HotpotQA 双口径汇总（审计 §6）：correct 字段 = 官方 EM；包含匹配
     # （旧口径，偏高 2–8pp）在各评测段另记，供跨口径对照，不参与训练
     hp_rows = [r for r in val_results if r.get("dataset") == "hotpotqa"]
@@ -229,6 +251,12 @@ def _save_outputs(
             (out_dir / f"val_results_{m}.json").write_text(
                 json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # Phase 2c 明细：val_only_pattern_<mode>.json
+    if only_pattern_results:
+        for m, rows in only_pattern_results.items():
+            (out_dir / f"val_only_pattern_{m}.json").write_text(
+                json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
     # val_no_pattern.json — Phase 2b 对照组逐题成绩（no-pattern rerun 开启时）
     if no_pattern_rerun is not None:
         (out_dir / "val_no_pattern.json").write_text(
@@ -255,6 +283,9 @@ def _save_outputs(
     if mode_results and len(mode_results) > 1:
         for m in mode_results:
             print(f"  - val_results_{m}.json (match-mode '{m}' per-question results)")
+    if only_pattern_results:
+        for m in only_pattern_results:
+            print(f"  - val_only_pattern_{m}.json (only-pattern rerun, pre-training prompt)")
     if no_pattern_rerun is not None:
         print("  - val_no_pattern.json (no-pattern rerun per-question results)")
     if empty_strategy is not None:
@@ -328,6 +359,7 @@ def _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
         "max_metric_calls": engine.max_metric_calls,
         "pattern_gen_mode": engine.pattern_gen_mode,
         "test_match_method": "+".join(engine.test_match_methods),
+        "only_pattern_rerun": get_config().only_pattern_rerun,
         "reflect_wrong_only": engine.reflect_wrong_only,
         "regularized_verify": engine.regularized_verify,
         "npo_window": engine.npo_window,
@@ -397,6 +429,7 @@ def run_dataset(
     reflection_thinking_budget: int | None = None,
     skip_initial_baseline: bool = False,
     max_metric_calls: int | None = None,
+    only_pattern_rerun: str | None = None,
 ) -> None:
     """Load a real dataset and run the two-phase loop, then save outputs.
 
@@ -495,6 +528,10 @@ def run_dataset(
     else:
         initial_baseline = engine.run_initial_baseline(eval_set)
 
+    # 训练前的策略快照：--only-pattern-rerun 对照用（"不改变 prompt"=
+    # 还原到训练开始前的文本，含 gepa/npo 的兜底提示尚未注入的状态）
+    pre_train_strategy = engine.task_lm.strategy
+
     print(f"\n########## Phase 1: Training & Reflection Loop ({n_iters} iters) ##########")
     history = engine.train_and_reflect(train, n_iters=n_iters, verbose=True,
                                        val_set=val)
@@ -519,6 +556,44 @@ def run_dataset(
     val_results = mode_results[first_mode]
     no_pattern_rerun = mode_results.get("none")
 
+    # Phase 2c（--only-pattern-rerun）：还原训练前的 prompt，只用 pattern
+    # 辅助评测。隔离"策略进化"与"规律积累"各自的贡献：
+    #   Phase 2（进化策略+pattern）− Phase 2c（原策略+pattern）= 策略进化净贡献
+    #   Phase 2c − Phase 0（原策略、无 pattern）= 规律积累净贡献
+    # 匹配方法独立于 --test-match-method，同样支持加号链；none 拒绝
+    # （还原 prompt 又不注入 pattern = Phase 0 重跑，无意义）。
+    only_pattern_spec = (cfg.only_pattern_rerun if only_pattern_rerun is None
+                         else only_pattern_rerun)
+    # CLI 覆盖写回配置单例：run_params / config.json 记实际生效值
+    cfg.only_pattern_rerun = only_pattern_spec
+    only_pattern_results: dict[str, list[dict]] = {}
+    if only_pattern_spec:
+        from sro.engine import parse_match_methods
+        op_modes = parse_match_methods(only_pattern_spec)
+        if "none" in op_modes:
+            raise ValueError(
+                "--only-pattern-rerun: 'none' is not meaningful here "
+                "(restored prompt + no patterns = Phase 0 rerun); "
+                "use vector/llm/random")
+        saved_strategy = engine.task_lm.strategy
+        engine.task_lm.strategy = pre_train_strategy
+        try:
+            for mode in op_modes:
+                engine.test_match_method = mode
+                engine._random_match_rng = _random.Random(seed)
+                engine.dynamic_learning = False if mode == "none" else saved_dyn
+                print(f"\n########## Phase 2c: Only-pattern rerun "
+                      f"[match={mode}, pre-training prompt] ##########")
+                try:
+                    rows, _ = run_phase2(engine, eval_set, dataset, eval_name,
+                                         mode=f"only-pattern-{mode}")
+                finally:
+                    engine.dynamic_learning = saved_dyn
+                only_pattern_results[mode] = rows
+        finally:
+            engine.task_lm.strategy = saved_strategy
+            engine.test_match_method = first_mode
+
     # ---- save outputs ----
     run_params = _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
                              dynamic_learning,
@@ -527,7 +602,8 @@ def run_dataset(
         output_dir = _default_output_dir(dataset)
     _save_outputs(Path(output_dir), dataset, cfg, run_params, history,
                   val_results, engine, initial_baseline, no_pattern_rerun,
-                  mode_results=mode_results)
+                  mode_results=mode_results,
+                  only_pattern_results=only_pattern_results or None)
 
 
 def build_parser(cfg) -> argparse.ArgumentParser:
@@ -606,6 +682,14 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                              "none=no pattern injection and dynamic learning off (strategy-only). "
                              "Chain with '+' (e.g. llm+random+none) to train once and eval test "
                              "once per mode in order; +none replaces the old --test-no-pattern-rerun")
+    parser.add_argument("--only-pattern-rerun", type=str, default=None,
+                        help="after training, re-eval test with the PRE-training prompt "
+                             "restored and patterns only (isolates strategy evolution from "
+                             "pattern accumulation). Value = matching method(s), same syntax "
+                             "as --test-match-method incl. '+' chains (e.g. vector+llm); "
+                             "'none' rejected (that would just rerun Phase 0). "
+                             "Writes val_only_pattern_<mode>.json + summary only_pattern_rerun "
+                             "(default from .env: ONLY_PATTERN_RERUN, empty=off)")
     parser.add_argument("--reflect-wrong-only", action="store_true",
                         default=None,
                         help="STEVE-style error-driven reflection: extract lessons/diagnostics ONLY from "
@@ -809,7 +893,8 @@ def main() -> None:
                     args.task_max_tokens, args.reflection_max_tokens,
                     args.task_thinking_budget, args.reflection_thinking_budget,
                     args.skip_initial_baseline,
-                    args.max_metric_calls)
+                    args.max_metric_calls,
+                    args.only_pattern_rerun)
     else:
         parser.print_help()
 

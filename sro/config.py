@@ -94,6 +94,10 @@ DEFAULTS = {
     # vector=纯cosine / llm=向量粗召回+LLM精选 / random=粗召回后随机抽k（消融）
     # / none=不注入pattern且关动态学习（纯策略硬答）。
     # 加号链（如 llm+random+none）= 训练一次后按序逐模式各评一遍 test。
+    # 训练后对照：还原训练前的 prompt，只用 pattern 辅助评测（空=不跑）。
+    # 取值同 TEST_MATCH_METHOD（vector/llm/random，可加号链；none 无意义——
+    # 还原 prompt 又不注入 pattern 就是 Phase 0 重跑）。
+    "ONLY_PATTERN_RERUN": "",
     "TEST_MATCH_METHOD": "vector",
     "LLM_MATCH_RECALL_K": "10",     # llm 模式：向量粗召回的候选数（LLM 从中判断哪些真正适用）
     "RANDOM_MATCH_RECALL_N": "10",  # random 模式：粗召回候选数 N（从中随机抽 TOP_K 条注入）
@@ -218,6 +222,7 @@ class Config:
     regularized_verify: bool
     # 测试时匹配方法
     test_match_method: str
+    only_pattern_rerun: str
     llm_match_recall_k: int
     random_match_recall_n: int
     match_judge_model: str
@@ -319,6 +324,7 @@ class Config:
             initial_prompt=g("INITIAL_PROMPT").strip(),
             regularized_verify=_parse_bool(g("REGULARIZED_VERIFY")),
             test_match_method=g("TEST_MATCH_METHOD"),
+            only_pattern_rerun=g("ONLY_PATTERN_RERUN").strip(),
             llm_match_recall_k=int(g("LLM_MATCH_RECALL_K")),
             random_match_recall_n=int(g("RANDOM_MATCH_RECALL_N")),
             match_judge_model=g("MATCH_JUDGE_MODEL"),
