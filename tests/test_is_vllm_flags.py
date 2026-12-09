@@ -92,6 +92,12 @@ class FakeSamplingParams:
     def __init__(self, **kw):
         self.kw = kw
 
+    def get(self, k, default=None):
+        return self.kw.get(k, default)
+
+    def __contains__(self, k):
+        return k in self.kw
+
 
 import types
 fake_vllm = types.ModuleType("vllm")
@@ -208,6 +214,79 @@ out_s = ts.chat("m", "s", "u", temperature=0.0, max_tokens=128,
                 enable_thinking=True, thinking_budget=64)
 check("natural stop one call", len(built[-1].calls), 1)
 check("natural stop passthrough", out_s, "<think>\ndone\n</think>\n\nAnswer: 4")
+
+# EXTRA_PARAMS 采样字段透传：top_p/top_k 进 SamplingParams；
+# HTTP 专属字段（model/stream/tools）忽略；非法 JSON 告警不炸
+class SPRecLLM:
+    def __init__(self, **kw):
+        self.sps = []
+        built.append(self)
+
+    def chat(self, messages, sampling_params=None, use_tqdm=False,
+             chat_template_kwargs=None, **kw):
+        self.sps.append(sampling_params)
+        class O:
+            text = "Answer: 42"
+            finish_reason = "stop"
+        return [type("R", (), {"outputs": [O()]})()]
+
+
+fake_vllm.LLM = SPRecLLM
+# 假 SamplingParams 记录 kwargs（上面 fake_vllm.SamplingParams 是 lambda **kw: kw）
+VE.shutdown_engines()
+L._task_client = None
+tp = L._get_task_client()
+tp.chat("m", "s", "u", temperature=0.6, max_tokens=128,
+        enable_thinking=False,
+        extra_params='{"top_p": 0.95, "top_k": 20, "model": "x", "stream": true}')
+sp = built[-1].sps[0]
+check("top_p passed", sp.get("top_p"), 0.95)
+check("top_k passed", sp.get("top_k"), 20)
+check("http-only ignored", "model" in sp or "stream" in sp, False)
+check("temperature kept", sp.get("temperature"), 0.6)
+
+# 非法 JSON：告警、按无 extra 跑
+import contextlib
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    tp.chat("m", "s", "u", temperature=0.6, max_tokens=128,
+            enable_thinking=False, extra_params="{bad json")
+check("bad json warns", "Invalid EXTRA_PARAMS" in buf.getvalue(), True)
+check("bad json no top_p", "top_p" in built[-1].sps[-1], False)
+
+# 两段式也带 top_p/top_k，且 max_tokens 仍由预算控制
+class BudgetSPLLM:
+    def __init__(self, **kw):
+        self.sps = []
+        built.append(self)
+
+    def chat(self, messages, sampling_params=None, use_tqdm=False,
+             chat_template_kwargs=None, continue_final_message=False,
+             add_generation_prompt=True):
+        self.sps.append(sampling_params)
+        if len(self.sps) == 1:
+            class O:
+                text = "<think>\nworking"
+                finish_reason = "length"
+            return [type("R", (), {"outputs": [O()]})()]
+        class O2:
+            text = "Answer: 4"
+            finish_reason = "stop"
+        return [type("R", (), {"outputs": [O2()]})()]
+
+
+fake_vllm.LLM = BudgetSPLLM
+VE.shutdown_engines()
+L._task_client = None
+tb2 = L._get_task_client()
+tb2.chat("m", "s", "u", temperature=0.6, max_tokens=128,
+         enable_thinking=True, thinking_budget=64,
+         extra_params='{"top_p": 0.95, "top_k": 20, "max_tokens": 999}')
+sps = built[-1].sps
+check("budget pass1 top_p", sps[0].get("top_p"), 0.95)
+check("budget pass2 top_k", sps[1].get("top_k"), 20)
+check("budget pass1 tokens controlled", sps[0].get("max_tokens"), 64)
+check("budget pass2 tokens controlled", sps[1].get("max_tokens"), 256)
 
 # budget >= max_tokens 或关思考：不走两段式
 fake_vllm.LLM = StopLLM

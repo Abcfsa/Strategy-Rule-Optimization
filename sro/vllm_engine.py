@@ -66,6 +66,32 @@ def get_engine(model_path: str, *, gpu_memory_utilization: float,
     return engine
 
 
+# EXTRA_PARAMS 里直接进 SamplingParams 的采样字段（与 HTTP 路径白名单
+# 对应的离线子集）。model/tools/stream 等 HTTP 专属字段忽略；
+# temperature/max_tokens 以函数参数为准，extra 里写了也覆盖（同 HTTP 语义）。
+_SAMPLING_FIELDS = (
+    "temperature", "max_tokens", "top_p", "top_k", "min_p",
+    "presence_penalty", "frequency_penalty", "repetition_penalty",
+    "seed", "stop", "stop_token_ids", "n", "best_of",
+    "min_tokens", "skip_special_tokens", "logprobs",
+)
+
+
+def _sampling_overrides(extra_params: str) -> dict:
+    """解析 EXTRA_PARAMS JSON，取采样字段；非法 JSON 打告警返回空（同 HTTP）。"""
+    import json
+    if not extra_params or not extra_params.strip():
+        return {}
+    try:
+        override = json.loads(extra_params)
+    except json.JSONDecodeError as e:
+        print(f"  [WARNING] Invalid EXTRA_PARAMS JSON: {e}")
+        return {}
+    if not isinstance(override, dict):
+        return {}
+    return {k: v for k, v in override.items() if k in _SAMPLING_FIELDS}
+
+
 class VllmInProcessClient:
     """包一个离线引擎，接口对齐 _OpenAIClient.chat。
 
@@ -90,17 +116,21 @@ class VllmInProcessClient:
         from vllm import SamplingParams
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": user}]
+        extra = _sampling_overrides(extra_params)
         if enable_thinking and 0 < thinking_budget < max_tokens:
             return self._chat_budget(messages, temperature, max_tokens,
-                                     thinking_budget)
-        sp = SamplingParams(temperature=temperature, max_tokens=max_tokens)
+                                     thinking_budget, extra)
+        sp_kw = dict(temperature=temperature, max_tokens=max_tokens)
+        sp_kw.update(extra)
+        sp = SamplingParams(**sp_kw)
         outs = self._engine.chat(
             messages, sampling_params=sp, use_tqdm=False,
             chat_template_kwargs={"enable_thinking": bool(enable_thinking)})
         return outs[0].outputs[0].text
 
     def _chat_budget(self, messages: list, temperature: float,
-                     total: int, budget: int) -> str:
+                     total: int, budget: int,
+                     extra: Optional[dict] = None) -> str:
         """两段式思考预算（与 _OpenAIClient._chat_vllm_budget 同语义）。
 
         第一段 max_tokens=budget 只给思考空间；自然收尾（finish!=length）
@@ -115,7 +145,11 @@ class VllmInProcessClient:
         """
         from vllm import SamplingParams
         from .llm import _OpenAIClient
-        sp1 = SamplingParams(temperature=temperature, max_tokens=budget)
+        extra = dict(extra or {})
+        extra.pop("max_tokens", None)      # 两段式的 token 预算由本函数控制
+        extra.pop("n", None)               # 两段式只取单条轨迹
+        extra.pop("best_of", None)
+        sp1 = SamplingParams(temperature=temperature, max_tokens=budget, **extra)
         out1 = self._engine.chat(
             messages, sampling_params=sp1, use_tqdm=False,
             chat_template_kwargs={"enable_thinking": True})[0].outputs[0]
@@ -131,7 +165,7 @@ class VllmInProcessClient:
         prefix = "<think>\n" + norm + "\n</think>\n\n"
         msgs2 = messages + [{"role": "assistant", "content": prefix}]
         sp2 = SamplingParams(temperature=temperature,
-                             max_tokens=max(256, total - budget))
+                             max_tokens=max(256, total - budget), **extra)
         out2 = self._engine.chat(
             msgs2, sampling_params=sp2, use_tqdm=False,
             continue_final_message=True, add_generation_prompt=False,
