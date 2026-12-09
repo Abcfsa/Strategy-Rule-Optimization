@@ -357,6 +357,8 @@ def _run_params(n_train, n_val, n_test, eval_name, n_iters, seed,
         "evo_mode": evo_mode, "train_retrieve_ctx": train_retrieve_ctx,
         "gepa_split": gepa_split,
         "max_metric_calls": engine.max_metric_calls,
+        "minibatch_size": engine.minibatch_size,
+        "max_prompt_length": engine.max_prompt_length,
         "pattern_gen_mode": engine.pattern_gen_mode,
         "test_match_method": "+".join(engine.test_match_methods),
         "only_pattern_rerun": get_config().only_pattern_rerun,
@@ -430,6 +432,8 @@ def run_dataset(
     skip_initial_baseline: bool = False,
     max_metric_calls: int | None = None,
     only_pattern_rerun: str | None = None,
+    minibatch_size: int | None = None,
+    max_prompt_length: int | None = None,
 ) -> None:
     """Load a real dataset and run the two-phase loop, then save outputs.
 
@@ -490,8 +494,10 @@ def run_dataset(
         evo_mode=evo_mode, train_retrieve_ctx=train_retrieve_ctx,
         max_metric_calls=(cfg.max_metric_calls if max_metric_calls is None
                           else max_metric_calls),
-        minibatch_size=cfg.minibatch_size,
-        max_prompt_length=cfg.max_prompt_length, seed=seed,
+        minibatch_size=(cfg.minibatch_size if minibatch_size is None
+                        else minibatch_size),
+        max_prompt_length=(cfg.max_prompt_length if max_prompt_length is None
+                           else max_prompt_length), seed=seed,
         pattern_gen_mode=pattern_gen_mode,
         test_match_method=test_match_method,
         reflect_wrong_only=reflect_wrong_only,
@@ -656,6 +662,14 @@ def build_parser(cfg) -> argparse.ArgumentParser:
                              "before stopping the evolution loop; n_iters is ignored in "
                              "gepa mode (default from .env: MAX_METRIC_CALLS="
                              f"{cfg.max_metric_calls})")
+    parser.add_argument("--minibatch-size", type=int, default=None,
+                        help="GEPA minibatch size b: tasks per proposal pre-screen "
+                             "(GEPA paper uses 3) (default from .env: MINIBATCH_SIZE="
+                             f"{cfg.minibatch_size})")
+    parser.add_argument("--max-prompt-length", type=int, default=None,
+                        help="reject reflected strategies longer than this many chars "
+                             "(GEPA paper has no cap; set large to approximate) "
+                             f"(default from .env: MAX_PROMPT_LENGTH={cfg.max_prompt_length})")
     parser.add_argument("--npo-window", type=int, default=None,
                         help="NPO sliding-window size W: number of recent prompt versions the "
                              "teacher sees (default from .env: NPO_WINDOW; W=1 degrades to "
@@ -894,7 +908,9 @@ def main() -> None:
                     args.task_thinking_budget, args.reflection_thinking_budget,
                     args.skip_initial_baseline,
                     args.max_metric_calls,
-                    args.only_pattern_rerun)
+                    args.only_pattern_rerun,
+                    args.minibatch_size,
+                    args.max_prompt_length)
     else:
         parser.print_help()
 

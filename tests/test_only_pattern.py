@@ -120,6 +120,23 @@ parser = m.build_parser(m.get_config())
 a = parser.parse_args(["--only-pattern-rerun", "llm+random"])
 check("cli parse", a.only_pattern_rerun, "llm+random")
 
+# --minibatch-size / --max-prompt-length：解析 + 覆盖进引擎与 config.json
+a2 = parser.parse_args(["--minibatch-size", "3", "--max-prompt-length", "100000"])
+check("cli minibatch", a2.minibatch_size, 3)
+check("cli maxprompt", a2.max_prompt_length, 100000)
+D.load = lambda dataset, **kw: (list(tiny), list(tiny), list(tiny))
+m.SROEngine.train_and_reflect = fake_tar
+try:
+    out3 = os.path.join(tmp, "flags")
+    m.run_dataset("gsm8k", 4, 4, 4, 1, 42, False, out3, "classic", False,
+                  minibatch_size=3, max_prompt_length=100000)
+    c3 = json.load(open(os.path.join(out3, "config.json"), encoding="utf-8"))
+    check("minibatch recorded", c3["minibatch_size"], 3)
+    check("maxprompt recorded", c3["max_prompt_length"], 100000)
+finally:
+    m.SROEngine.train_and_reflect = saved_tar
+    D.load = saved_load
+
 if FAILS:
     print(f"only-pattern rerun: {len(FAILS)} FAILED")
     for f in FAILS:
