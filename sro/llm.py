@@ -635,6 +635,47 @@ class Embedder:
 
 
 # ---------------------------------------------------------------------------
+# 反思 prompt 的上下文预算（token 粗估 + 按预算截断轨迹）
+# ---------------------------------------------------------------------------
+
+# CJK 统一表意文字、假名、注音、全角标点：约 1 字 1 token；其余约 4 字符 1 token
+_CJK_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
+_DEFAULT_CONTEXT_TOKENS = 32768     # 未配置上下文时的保守默认（Qwen3 默认生成上下文）
+_REFLECTION_OUTPUT_RESERVE = 768    # 模板固定文字 + 输出之外的安全余量
+
+
+def _approx_tokens(text: str) -> int:
+    """不依赖 tokenizer 的粗略 token 数估计（偏保守：宁可高估）。"""
+    cjk = len(_CJK_RE.findall(text))
+    return cjk + (len(text) - cjk) // 4 + 1
+
+
+def _cut_to_tokens(text: str, budget_tokens: int) -> str:
+    """把 text 截到约 budget_tokens 个 token：保留开头一半 + 结尾一半预算。
+
+    结尾保留最终答案所在的段（诊断最需要），开头保留推理的起点；中间用
+    标记注明截掉了多少。预算内原样返回。
+    """
+    full = _approx_tokens(text)
+    if full <= budget_tokens:
+        return text
+    half = max(budget_tokens, 32) // 2
+
+    def _scan(limit: int, step: int) -> int:
+        cum, i = 0.0, 0 if step > 0 else len(text) - 1
+        while 0 <= i < len(text) and cum < limit:
+            cum += 1.0 if _CJK_RE.match(text[i]) else 0.25
+            i += step
+        return i
+
+    head_end = _scan(half, 1)
+    tail_start = _scan(half, -1)
+    marker = (f"\n…[truncated to fit the context window: ~{full} -> ~{budget_tokens} "
+              f"tokens; middle omitted]…\n")
+    return text[:head_end] + marker + text[tail_start:]
+
+
+# ---------------------------------------------------------------------------
 # TaskLM —— 任务模型
 # ---------------------------------------------------------------------------
 
@@ -1370,25 +1411,68 @@ class ReflectionLM:
         return "wrong_answer"
 
     # ---- GEPA 辅助：诊断反馈与错误聚类 ----
-    def _build_diagnostic_feedback(self, traces: list[Trace]) -> str:
+    def _reflection_window(self) -> int:
+        """反思 prompt 的上下文窗口（token）。
+
+        取 REFLECTION_MAX_CONTEXT_LEN（HTTP 路径用同一个键注入 max_model_len），
+        否则 SRO_VLLM_MAX_MODEL_LEN，否则保守默认 32768。
+        """
+        cfg = get_config()
+        return (self.max_context_len or cfg.sro_vllm_max_model_len
+                or _DEFAULT_CONTEXT_TOKENS)
+
+    def _trace_budget(self, n_traces: int, fixed_text: str) -> int:
+        """每条轨迹可用的 token 预算 =（窗口 − 输出上限 − 余量 − 固定文字）/ 轨迹数。
+
+        预算小到放不下有意义的一段时抬到 256 并告警——那说明父策略本身
+        快占满窗口，应调小 MAX_PROMPT_LENGTH 或 REFLECTION_MAX_TOKENS。
+        """
+        window = self._reflection_window()
+        fixed = _approx_tokens(fixed_text)
+        per = (window - self.max_tokens - _REFLECTION_OUTPUT_RESERVE - fixed) \
+            // max(1, n_traces)
+        if per < 256:
+            print(f"[WARN] reflection context budget is nearly exhausted: window "
+                  f"{window} tokens, output reserve {self.max_tokens}, fixed text "
+                  f"~{fixed} tokens, {n_traces} traces -> {per} tokens per trace; "
+                  f"using 256 (the prompt may still overflow). Lower "
+                  f"MAX_PROMPT_LENGTH or REFLECTION_MAX_TOKENS.")
+            per = 256
+        return per
+
+    def _build_diagnostic_feedback(self, traces: list[Trace],
+                                   fixed_text: Optional[str] = None) -> str:
         """Build diagnostic feedback text from minibatch traces.
 
         Adapts v3's _build_diagnostic_feedback to SRO's Trace objects.
         reflect_wrong_only=True 时只保留错误轨迹（STEVE 式错误驱动，
         已正确样本的反馈是噪声梯度）。
+
+        fixed_text：这条反思 prompt 里不改动的部分（父策略）。给了就按
+        上下文窗口给每条轨迹分预算并截断（真机 2026-12-10：父策略 + 整段
+        轨迹曾撑爆 Qwen3-8B 的 40960 窗口）；None 不截断（旧行为）。
         """
         if self.reflect_wrong_only:
             traces = [t for t in traces if not t.result.correct]
         lines = []
+        per_trace = self._trace_budget(len(traces), fixed_text) if fixed_text is not None else None
+        raw = kept = 0
         for i, t in enumerate(traces):
             status = "CORRECT" if t.result.correct else "WRONG"
             error_type = "" if t.result.correct else self._classify_error_type(
                 t.result.answer, "", t.trajectory)
+            trajectory = t.trajectory
+            raw += _approx_tokens(trajectory)
+            if per_trace is not None:
+                # 每条轨迹的预算扣掉题面与答案行的开销
+                trajectory = _cut_to_tokens(
+                    trajectory, per_trace - _approx_tokens(t.query or t.problem) - 24)
+                kept += _approx_tokens(trajectory)
             entry = (
                 f"--- Example {i+1} [{status}]"
                 f"{f'  Error type: {error_type}' if error_type else ''}\n"
                 f"Problem: {t.query or t.problem}\n"
-                f"Model's full reasoning:\n{t.trajectory}\n"
+                f"Model's full reasoning:\n{trajectory}\n"
                 f"Model's answer: {t.result.answer}\n"
                 f"Correct answer: {t.context.get('gold_answer', 'N/A')}\n"
             )
@@ -1399,6 +1483,10 @@ class ReflectionLM:
                     f"Got '{t.result.answer}'.\n"
                 )
             lines.append(entry)
+        if per_trace is not None and kept < raw:
+            print(f"[Reflection] trajectories truncated to fit the context window: "
+                  f"~{raw} -> ~{kept} tokens over {len(traces)} traces "
+                  f"(window {self._reflection_window()}, output reserve {self.max_tokens})")
         return "\n".join(lines)
 
     def _cluster_error_patterns(self, traces: list[Trace]) -> str:
@@ -1743,7 +1831,8 @@ class ReflectionLM:
         cross_aware_gen=True 时调用方应传入 kb_patterns（KB 已有规律文本），
         新策略提示据此避免与 KB 规律重复（方法论/实例级分工）。
         """
-        detailed_traces = self._build_diagnostic_feedback(minibatch_traces)
+        detailed_traces = self._build_diagnostic_feedback(
+            minibatch_traces, fixed_text=parent.text)
         error_summary = self._cluster_error_patterns(minibatch_traces)
         reflection_prompt = (
             f"I provided an assistant with the following instruction to solve the task:\n\n"
