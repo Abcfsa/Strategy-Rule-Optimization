@@ -638,16 +638,25 @@ class Embedder:
 # 反思 prompt 的上下文预算（token 粗估 + 按预算截断轨迹）
 # ---------------------------------------------------------------------------
 
-# CJK 统一表意文字、假名、注音、全角标点：约 1 字 1 token；其余约 4 字符 1 token
+# CJK 统一表意文字、假名、注音、全角标点：约 1 字 1 token；其余按 2.5 字符 1 token 保守估计（数学/代码密集文本实测约 2.9）
 _CJK_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
 _DEFAULT_CONTEXT_TOKENS = 32768     # 未配置上下文时的保守默认（Qwen3 默认生成上下文）
-_REFLECTION_OUTPUT_RESERVE = 768    # 模板固定文字 + 输出之外的安全余量
+_REFLECTION_OUTPUT_RESERVE = 1024   # 模板固定文字 + 输出之外的安全余量
 
 
 def _approx_tokens(text: str) -> int:
     """不依赖 tokenizer 的粗略 token 数估计（偏保守：宁可高估）。"""
     cjk = len(_CJK_RE.findall(text))
-    return cjk + (len(text) - cjk) // 4 + 1
+    return cjk + int((len(text) - cjk) * 0.4) + 1
+
+
+def _is_context_overflow(error: BaseException) -> bool:
+    """判断一次 LLM 调用异常是否为"prompt 超过上下文窗口"（vLLM 校验错 / OpenAI 400）。"""
+    msg = str(error).lower()
+    return any(k in msg for k in (
+        "context length", "context window", "exceeds this limit",
+        "context_length_exceeded", "too many tokens", "maximum length",
+        "reduce the length of the input prompt"))
 
 
 def _cut_to_tokens(text: str, budget_tokens: int) -> str:
@@ -659,19 +668,20 @@ def _cut_to_tokens(text: str, budget_tokens: int) -> str:
     full = _approx_tokens(text)
     if full <= budget_tokens:
         return text
+    marker = (f"\n…[truncated to fit the context window: ~{full} -> ~{budget_tokens} "
+              f"tokens; middle omitted]…\n")
+    budget_tokens = budget_tokens - _approx_tokens(marker)     # 标记本身也占预算
     half = max(budget_tokens, 32) // 2
 
     def _scan(limit: int, step: int) -> int:
         cum, i = 0.0, 0 if step > 0 else len(text) - 1
         while 0 <= i < len(text) and cum < limit:
-            cum += 1.0 if _CJK_RE.match(text[i]) else 0.25
+            cum += 1.0 if _CJK_RE.match(text[i]) else 0.4
             i += step
         return i
 
     head_end = _scan(half, 1)
     tail_start = _scan(half, -1)
-    marker = (f"\n…[truncated to fit the context window: ~{full} -> ~{budget_tokens} "
-              f"tokens; middle omitted]…\n")
     return text[:head_end] + marker + text[tail_start:]
 
 
@@ -1441,7 +1451,9 @@ class ReflectionLM:
         return per
 
     def _build_diagnostic_feedback(self, traces: list[Trace],
-                                   fixed_text: Optional[str] = None) -> str:
+                                   fixed_text: Optional[str] = None,
+                                   scale: float = 1.0,
+                                   per_trace: Optional[int] = None) -> str:
         """Build diagnostic feedback text from minibatch traces.
 
         Adapts v3's _build_diagnostic_feedback to SRO's Trace objects.
@@ -1455,7 +1467,11 @@ class ReflectionLM:
         if self.reflect_wrong_only:
             traces = [t for t in traces if not t.result.correct]
         lines = []
-        per_trace = self._trace_budget(len(traces), fixed_text) if fixed_text is not None else None
+        if per_trace is None and fixed_text is not None:
+            per_trace = self._trace_budget(len(traces), fixed_text)
+        if per_trace is not None:
+            # scale < 1：溢出重试时同比缩小；128 是仍保留头尾两段的下限
+            per_trace = max(128, int(per_trace * scale))
         raw = kept = 0
         for i, t in enumerate(traces):
             status = "CORRECT" if t.result.correct else "WRONG"
@@ -1463,26 +1479,28 @@ class ReflectionLM:
                 t.result.answer, "", t.trajectory)
             trajectory = t.trajectory
             raw += _approx_tokens(trajectory)
-            if per_trace is not None:
-                # 每条轨迹的预算扣掉题面与答案行的开销
-                trajectory = _cut_to_tokens(
-                    trajectory, per_trace - _approx_tokens(t.query or t.problem) - 24)
-                kept += _approx_tokens(trajectory)
-            entry = (
+            head = (
                 f"--- Example {i+1} [{status}]"
                 f"{f'  Error type: {error_type}' if error_type else ''}\n"
                 f"Problem: {t.query or t.problem}\n"
-                f"Model's full reasoning:\n{trajectory}\n"
-                f"Model's answer: {t.result.answer}\n"
+                f"Model's full reasoning:\n"
+            )
+            tail = (
+                f"\nModel's answer: {t.result.answer}\n"
                 f"Correct answer: {t.context.get('gold_answer', 'N/A')}\n"
             )
             if not t.result.correct:
-                entry += (
+                tail += (
                     f"Diagnosis: The model produced {error_type.replace('_', ' ')}. "
                     f"Reasoning length: {self._count_reasoning_steps(t.trajectory)} estimated steps. "
                     f"Got '{t.result.answer}'.\n"
                 )
-            lines.append(entry)
+            if per_trace is not None:
+                # 这条记录的预算 = 每条额度 − 除轨迹以外的全部文字（标题行、题面、答案行、诊断）
+                trajectory = _cut_to_tokens(
+                    trajectory, per_trace - _approx_tokens(head) - _approx_tokens(tail) - 4)
+                kept += _approx_tokens(trajectory)
+            lines.append(head + trajectory + tail)
         if per_trace is not None and kept < raw:
             print(f"[Reflection] trajectories truncated to fit the context window: "
                   f"~{raw} -> ~{kept} tokens over {len(traces)} traces "
@@ -1831,9 +1849,20 @@ class ReflectionLM:
         cross_aware_gen=True 时调用方应传入 kb_patterns（KB 已有规律文本），
         新策略提示据此避免与 KB 规律重复（方法论/实例级分工）。
         """
-        detailed_traces = self._build_diagnostic_feedback(
-            minibatch_traces, fixed_text=parent.text)
         error_summary = self._cluster_error_patterns(minibatch_traces)
+        sys = ("You are an expert prompt engineer. Return ONLY the new instruction text.")
+        return self._call_with_context_retry(
+            sys, lambda scale: self._render_gepa_reflection(
+                parent, minibatch_traces, error_summary, kb_patterns, scale),
+            label=f"GEPA reflection (iteration {iteration})")
+
+    def _render_gepa_reflection(self, parent: Strategy, traces: list[Trace],
+                                error_summary: str,
+                                kb_patterns: Optional[list[str]],
+                                scale: float) -> str:
+        """渲染 GEPA 反思 prompt；scale < 1 时每条轨迹的预算同比缩小（溢出重试用）。"""
+        detailed_traces = self._build_diagnostic_feedback(
+            traces, fixed_text=parent.text + error_summary, scale=scale)
         reflection_prompt = (
             f"I provided an assistant with the following instruction to solve the task:\n\n"
             f"```\n{parent.text}\n```\n\n"
@@ -1858,8 +1887,29 @@ class ReflectionLM:
             f"Do NOT include explanations — only the new instruction."
             f"{self._strategy_awareness_note(kb_patterns)}"
         )
-        sys = ("You are an expert prompt engineer. Return ONLY the new instruction text.")
-        return self._call_llm(system=sys, user=reflection_prompt)
+        return reflection_prompt
+
+    def _call_with_context_retry(self, system: str, render, label: str,
+                                 attempts: int = 4) -> str:
+        """调 render(scale) 渲染 prompt 并调用反思模型；上下文溢出时减半重试。
+
+        粗略的 token 估计可能低估真实 token 数（真机 2026-12-10：估计 ~2.9 万、
+        实际 >=40961）。溢出时把每条轨迹的预算减半再渲染，最多重试 attempts-1 次；
+        仍溢出（父策略本身放不下）或别的异常原样上抛——不让引擎因为一次溢出
+        就终止整个进化循环。
+        """
+        scale = 1.0
+        for attempt in range(attempts):
+            try:
+                return self._call_llm(system=system, user=render(scale))
+            except Exception as e:
+                if attempt == attempts - 1 or not _is_context_overflow(e):
+                    raise
+                print(f"[Reflection] {label}: prompt overflowed the context window "
+                      f"({str(e)[:110]}); retrying with half the trajectory budget")
+                scale *= 0.5
+        raise RuntimeError("unreachable")     # pragma: no cover
+
 
     # ---- NPO：滑动窗口教师反思 ----
     def reflect_npo(self, window: list,
@@ -1880,6 +1930,20 @@ class ReflectionLM:
         cross_aware_gen=True 时调用方应传入 kb_patterns（KB 已有规律文本），
         教师提示据此避免与 KB 规律重复（方法论/实例级分工）。
         """
+        sys = ("You are an expert prompt engineer. Return ONLY the new instruction text.")
+        return self._call_with_context_retry(
+            sys, lambda scale: self._render_npo_teacher(window, kb_patterns, scale),
+            label="NPO teacher revision")
+
+    def _render_npo_teacher(self, window: list,
+                            kb_patterns: Optional[list[str]], scale: float) -> str:
+        """渲染 NPO 教师提示；窗口内所有版本的轨迹共享同一个上下文预算。"""
+        fixed_all = "\n".join(s.text for s, _, _ in window)
+        total_shown = sum(min(len(t), self.pattern_max_traces) for _, t, _ in window)
+        per_trace = (self._trace_budget(total_shown, fixed_all)
+                     if total_shown else None)
+        if per_trace is not None:
+            per_trace = max(128, int(per_trace * scale))
         sections = []
         for v, (strategy, traces, val_score) in enumerate(window, start=1):
             n_ok = sum(1 for t in traces if t.result.correct)
@@ -1889,7 +1953,7 @@ class ReflectionLM:
                 f"=== Prompt version {v} (validation score P({v}) = {val_score:.3f}) ===\n"
                 f"Prompt text:\n```\n{strategy.text}\n```\n\n"
                 f"Rollouts for version {v} ({n_ok}/{len(traces)} correct):\n"
-                f"{self._build_diagnostic_feedback(shown)}\n"
+                f"{self._build_diagnostic_feedback(shown, per_trace=per_trace)}\n"
             )
             if omitted > 0:
                 section += f"({omitted} more rollouts omitted for brevity)\n"
@@ -1916,8 +1980,8 @@ class ReflectionLM:
             f"or patch). Do NOT include explanations — only the new instruction."
             f"{self._strategy_awareness_note(kb_patterns)}"
         )
-        sys = ("You are an expert prompt engineer. Return ONLY the new instruction text.")
-        return self._call_llm(system=sys, user=teacher_prompt)
+        return teacher_prompt
+
 
     # ---- 阶段二：单题动态归纳 ----
     def extract_pattern_from_question(self, question: str) -> Example:
