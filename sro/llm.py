@@ -301,8 +301,12 @@ class _OpenAIClient:
                     kwargs["reasoning_effort"] = "none"
                 elif "glm" in ml:
                     self._inject(kwargs, "reasoning", False)
-        # 上下文长度
-        if max_context_len > 0 and "max_model_len" not in kwargs.get("extra_body", {}):
+        # 上下文长度。max_model_len 是 vLLM 服务端的参数，别的 API 不认（会 400）：
+        # 只在 vLLM 端点注入。REFLECTION_MAX_CONTEXT_LEN 同时是反思 prompt 的预算
+        # 窗口（ReflectionLM._reflection_window），远程大上下文模型需要把它调大
+        # 到该模型的窗口，否则轨迹会按默认的 32768 被不必要地截断。
+        if (max_context_len > 0 and self.backend == "vllm"
+                and "max_model_len" not in kwargs.get("extra_body", {})):
             self._inject(kwargs, "max_model_len", max_context_len)
         return kwargs
 

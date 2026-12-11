@@ -332,6 +332,26 @@ try:
     http = L._OpenAIClient(base_url="http://127.0.0.1:9/v1", api_key="x")
     check("http no local tokenizer", http.token_count("abc"), None)
 
+    # 远程大上下文反思模型：窗口要能调大（否则轨迹按默认 32768 被截），但
+    # max_model_len 是 vLLM 参数，不能发给别的 API
+    def kw(client, ctx):
+        # 注入位置随 SDK 版本不同（extra_body 或顶层），两处都看
+        k = client.build_api_kwargs("m", temperature=0.0, max_tokens=1024,
+                                    enable_thinking=False, max_context_len=ctx,
+                                    extra_params="")
+        return dict(k, **k.get("extra_body", {}))
+    vllm_http = L._OpenAIClient(base_url="http://10.0.0.5:8000/v1", api_key="x")
+    remote = L._OpenAIClient(base_url="https://api.example.com/v1", api_key="x", backend="other")
+    check("vllm endpoint gets max_model_len",
+          kw(vllm_http, 131072)["max_model_len"], 131072)
+    check("remote api: no max_model_len",
+          "max_model_len" in kw(remote, 200000), False)
+    remote_lm = ReflectionLM(embedder=FakeEmbedder())
+    remote_lm.max_context_len = 200000
+    check("remote window drives the budget", remote_lm._reflection_window(), 200000)
+    check("remote window: no truncation needed",
+          remote_lm._trace_budget(5, "Be careful.") * 5 > 150000, True)
+
     # ---- 场景一（真机日志的复刻）：父策略本身就放不下 ----
     # 1.2 万个汉字：粗估 1.2 万 token，真实 3.6 万；加输出预留超过 40960。
     # 旧代码在这里把轨迹截了十倍还在重试；现在发请求前就量出来，直接说明原因。
