@@ -92,9 +92,6 @@ def _sampling_overrides(extra_params: str) -> dict:
     return {k: v for k, v in override.items() if k in _SAMPLING_FIELDS}
 
 
-_NO_TOKENIZER = object()      # 还没尝试过取 tokenizer 的标记
-
-
 class VllmInProcessClient:
     """包一个离线引擎，接口对齐 _OpenAIClient.chat。
 
@@ -110,46 +107,6 @@ class VllmInProcessClient:
     def __init__(self, engine, model_path: str) -> None:
         self._engine = engine
         self._model_path = model_path
-        self._tok = _NO_TOKENIZER
-
-    def _tokenizer(self):
-        """引擎的 tokenizer；取不到返回 None（只尝试一次）。
-
-        不同 vLLM 版本暴露的位置不同（LLM.get_tokenizer() / LLM.tokenizer /
-        llm_engine.get_tokenizer()），逐个试；任何失败都退回 None，调用方
-        改用粗估，不影响正常调用。
-        """
-        if self._tok is _NO_TOKENIZER:
-            self._tok = None
-            engine = self._engine
-            getters = (
-                lambda: engine.get_tokenizer(),
-                lambda: engine.tokenizer,
-                lambda: engine.llm_engine.get_tokenizer(),
-            )
-            for getter in getters:
-                try:
-                    tok = getter()
-                except Exception:
-                    continue
-                if tok is not None:
-                    self._tok = tok
-                    break
-        return self._tok
-
-    def token_count(self, text: str) -> Optional[int]:
-        """真实 tokenizer 的 token 数（不含聊天模板）；没有 tokenizer 时返回 None。
-
-        反思 prompt 的上下文预算靠它：按字符粗估在真机上连错两次
-        （2026-12-10/11），轨迹截到很短仍然溢出。
-        """
-        tok = self._tokenizer()
-        if tok is None:
-            return None
-        try:
-            return len(tok.encode(text, add_special_tokens=False))
-        except Exception:
-            return None
 
     def chat(self, model: str, system: str, user: str, *,
              temperature: float, max_tokens: int,
