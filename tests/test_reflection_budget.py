@@ -185,7 +185,7 @@ try:
     except ValueError as e:
         raised = str(e)
     check("persistent overflow raises", raised, OVERFLOW_MSG)
-    check("persistent overflow attempts", client.calls, 4)
+    check("persistent overflow attempts", client.calls, 6)      # 预算减半 4 档 + 丢轨迹 2 档
 
     # 非溢出异常：不重试，直接上抛
     client = FlakyClient(99, RuntimeError("connection reset"))
@@ -197,7 +197,140 @@ try:
     check("other error propagates", raised, "connection reset")
     check("other error one call", client.calls, 1)
 
-    # ---- NPO 教师提示：多版本轨迹共享一个预算，同样有溢出重试 ----
+    # ==== 真实 tokenizer 计数（真机 2026-12-11：估计连错两次后不再猜）====
+    import types
+    from sro.llm import _CJK_RE
+    from sro.vllm_engine import VllmInProcessClient
+
+    # 本机没有 vllm：进程内客户端的 chat 会 import SamplingParams，给个假的
+    fake_vllm = types.ModuleType("vllm")
+
+    class _SP:
+        def __init__(self, **kw):
+            self.kw = kw
+    fake_vllm.SamplingParams = _SP
+    sys.modules["vllm"] = fake_vllm
+
+    class ByteLevelTok:
+        """复刻真机的错配：CJK 字符每个 3 个 token（字节级），其余每 4 字符 1 个。
+        粗估把 CJK 按 1 个算，于是低估 3 倍。"""
+
+        def encode(self, text, add_special_tokens=False):
+            ids, other = [], 0
+            for ch in text:
+                if _CJK_RE.match(ch):
+                    ids.extend((1, 2, 3))
+                else:
+                    other += 1
+                    if other % 4 == 0:
+                        ids.append(4)
+            return ids
+
+    class FakeEngine:
+        """有 tokenizer 的离线引擎：prompt 的真实 token 数达到 LIMIT 就抛溢出。"""
+
+        LIMIT = 40960
+
+        def __init__(self, with_tokenizer=True):
+            self.prompts, self.with_tokenizer = [], with_tokenizer
+
+        def get_tokenizer(self):
+            if not self.with_tokenizer:
+                raise AttributeError("no tokenizer")
+            return ByteLevelTok()
+
+        def chat(self, messages, sampling_params=None, **kw):
+            user = messages[-1]["content"]
+            self.prompts.append(user)
+            if len(ByteLevelTok().encode(user)) >= self.LIMIT:
+                raise ValueError(OVERFLOW_MSG)
+
+            class O:
+                text, finish_reason = "NEW STRATEGY TEXT", "stop"
+            return [type("R", (), {"outputs": [O()]})()]
+
+    def real_tokens(text):
+        return len(ByteLevelTok().encode(text))
+
+    # 中英混排的轨迹：粗估 13 token、真实 30 token（和真机日志同一类错配）
+    mixed = "设x为所求。计算 17*23=391，"
+    check("mismatch reproduced", _approx_tokens(mixed * 100) * 2 < real_tokens(mixed * 100), True)
+
+    def mixed_text(n):
+        """非周期的混排轨迹：结尾片段在全文里只出现一次。"""
+        return "".join(f"设x{i}为所求。计算 {i}*7={i * 7}，" for i in range(n))
+
+    # 引擎取不到 tokenizer：token_count 为 None，调用方退回粗估
+    check("engine without tokenizer", VllmInProcessClient(
+        FakeEngine(with_tokenizer=False), "m").token_count("abc"), None)
+    check("client counts", VllmInProcessClient(FakeEngine(), "m").token_count("设x为所求。"), 15)
+    # HTTP 客户端：模型不是本地目录时也给不出计数
+    http = L._OpenAIClient(base_url="http://127.0.0.1:9/v1", api_key="x")
+    check("http no local tokenizer", http.token_count("abc"), None)
+
+    # ---- 场景一（真机日志的复刻）：父策略本身就放不下 ----
+    # 1.2 万个汉字：粗估 1.2 万 token，真实 3.6 万；加输出预留超过 40960。
+    # 旧代码在这里把轨迹截了十倍还在重试；现在发请求前就量出来，直接说明原因。
+    engine = FakeEngine()
+    inproc = VllmInProcessClient(engine, "m")
+    L._get_reflection_client = lambda: inproc
+    huge_cn = Strategy(text="策" * 12000, version=0)
+    check("cn strategy real tokens", real_tokens(huge_cn.text), 36000)
+    buf, err = io.StringIO(), ""
+    try:
+        with contextlib.redirect_stdout(buf):
+            lm.reflect_gepa(huge_cn, traces_with(mixed_text(400), 5), 1)
+    except RuntimeError as e:
+        err = str(e)
+    log = buf.getvalue()
+    check("unsalvageable not sent", engine.prompts, [])       # 没有白白发出的请求
+    check("unsalvageable explains", "does not fit" in err and "Shorten the" in err, True)
+    check("unsalvageable real count reported",
+          "counted by the tokenizer" in log and "parent strategy ~36000" in log, True)
+    check("unsalvageable blames strategy", "parent strategy alone" in log, True)
+
+    # ---- 场景二：固定部分放得下，轨迹按真实 token 截到刚好 ----
+    ok_parent = Strategy(text="策" * 3000, version=0)         # 真实 9000 token
+    math_traces = traces_with(mixed_text(1500), 5)            # 每条粗估 2 万、真实 4.5 万
+    engine = FakeEngine()
+    inproc = VllmInProcessClient(engine, "m")
+    L._get_reflection_client = lambda: inproc
+    res, out = quiet(lm.reflect_gepa, ok_parent, math_traces, 1)
+    check("real counter: one call", len(engine.prompts), 1)
+    check("real counter: result", res, "NEW STRATEGY TEXT")
+    check("real counter: fits for real",
+          real_tokens(engine.prompts[0]) + lm.max_tokens <= window, True)
+    check("real counter: tails kept", engine.prompts[0].count(mixed_text(1500)[-24:]), 5)
+
+    # 对照：同样的输入只按粗估（客户端给不出计数）会排出多大的 prompt
+    L._get_reflection_client = lambda: RecordingClient()
+    with contextlib.redirect_stdout(io.StringIO()):
+        est_prompt, _ = lm._render_gepa_reflection(
+            ok_parent, math_traces, lm._cluster_error_patterns(math_traces), None, 1.0, None)
+    check("estimate alone would overflow", real_tokens(est_prompt) >= 40960, True)
+
+    # ---- 场景三：有真实计数、靠丢轨迹救回来 ----
+    # 父策略 1 万个汉字（真实 3 万），窗口减输出预留只剩约 8 千给 5 条轨迹
+    tight = Strategy(text="策" * 10000, version=0)
+    engine = FakeEngine()
+    inproc = VllmInProcessClient(engine, "m")
+    L._get_reflection_client = lambda: inproc
+    res, out = quiet(lm.reflect_gepa, tight, traces_with(mixed_text(3000), 5), 1)
+    check("tight: result", res, "NEW STRATEGY TEXT")
+    check("tight: fits", all(real_tokens(p) + lm.max_tokens <= window for p in engine.prompts), True)
+    check("tight: no engine errors", len(engine.prompts), 1)   # 量过才发，引擎一次没报溢出
+
+    # ---- NPO（真实计数）：多版本轨迹共享一个预算 ----
+    npo_window = [(Strategy(text="V" * 4000, version=0), traces_with(mixed_text(2000), 4), 0.4),
+                  (Strategy(text="W" * 4000, version=1), traces_with(mixed_text(2000), 4), 0.5)]
+    engine = FakeEngine()
+    inproc = VllmInProcessClient(engine, "m")
+    L._get_reflection_client = lambda: inproc
+    res, out = quiet(lm.reflect_npo, npo_window)
+    check("npo real counter: result", res, "NEW STRATEGY TEXT")
+    check("npo real counter: fits", real_tokens(engine.prompts[-1]) + lm.max_tokens <= window, True)
+
+    # ---- NPO 教师提示：多版本轨迹共享一个预算，同样有溢出重试（粗估路径）----
     client = FlakyClient(1, ValueError(OVERFLOW_MSG))
     L._get_reflection_client = lambda: client
     npo_window = [(Strategy(text="V" * 4000, version=0), traces_with(big_traj, 4), 0.4),

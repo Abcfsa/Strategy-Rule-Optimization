@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -108,6 +109,9 @@ class TrainSample:
 # ---------------------------------------------------------------------------
 
 
+_NO_TOKENIZER = object()      # 还没尝试过取 tokenizer 的标记
+
+
 class _OpenAIClient:
     """OpenAI 兼容客户端。支持自定义端点和密钥。
 
@@ -123,6 +127,7 @@ class _OpenAIClient:
         # 答成 5xx，也会夹在评测请求中间。默认 True，其余端点的行为不变。
         self._client = None
         self.is_real = False
+        self._tok = _NO_TOKENIZER
         cfg = get_config()
         self._cfg = cfg
         self._max_retries = cfg.max_retries
@@ -164,6 +169,32 @@ class _OpenAIClient:
         except Exception:
             self._client = None
             self.is_real = False
+
+    def _tokenizer(self):
+        """本地有权重目录时加载其 tokenizer；取不到返回 None（每类只试一次）。"""
+        if self._tok is _NO_TOKENIZER:
+            self._tok = None
+            try:
+                from .model_path import resolve_model_path
+                for name in (self._cfg.reflection_model, self._cfg.task_model):
+                    path = resolve_model_path(name) if name else ""
+                    if os.path.isdir(os.path.expanduser(path)):
+                        from transformers import AutoTokenizer
+                        self._tok = AutoTokenizer.from_pretrained(path)
+                        break
+            except Exception:
+                self._tok = None
+        return self._tok
+
+    def token_count(self, text: str) -> Optional[int]:
+        """真实 tokenizer 的 token 数（不含聊天模板）；没有 tokenizer 时返回 None。"""
+        tok = self._tokenizer()
+        if tok is None:
+            return None
+        try:
+            return len(tok.encode(text, add_special_tokens=False))
+        except Exception:
+            return None
 
     @staticmethod
     def _detect_backend(base_url: str, explicit: str = "auto") -> str:
@@ -659,30 +690,43 @@ def _is_context_overflow(error: BaseException) -> bool:
         "reduce the length of the input prompt"))
 
 
-def _cut_to_tokens(text: str, budget_tokens: int) -> str:
-    """把 text 截到约 budget_tokens 个 token：保留开头一半 + 结尾一半预算。
+def _cut_by_est(text: str, est_budget: float, marker: str) -> str:
+    """按粗估 token 数把 text 截成"开头一半 + 结尾一半"，中间放 marker。"""
+    half = max(est_budget - _approx_tokens(marker), 16) / 2
 
-    结尾保留最终答案所在的段（诊断最需要），开头保留推理的起点；中间用
-    标记注明截掉了多少。预算内原样返回。
-    """
-    full = _approx_tokens(text)
-    if full <= budget_tokens:
-        return text
-    marker = (f"\n…[truncated to fit the context window: ~{full} -> ~{budget_tokens} "
-              f"tokens; middle omitted]…\n")
-    budget_tokens = budget_tokens - _approx_tokens(marker)     # 标记本身也占预算
-    half = max(budget_tokens, 32) // 2
-
-    def _scan(limit: int, step: int) -> int:
+    def _scan(limit: float, step: int) -> int:
         cum, i = 0.0, 0 if step > 0 else len(text) - 1
         while 0 <= i < len(text) and cum < limit:
             cum += 1.0 if _CJK_RE.match(text[i]) else 0.4
             i += step
         return i
 
-    head_end = _scan(half, 1)
-    tail_start = _scan(half, -1)
-    return text[:head_end] + marker + text[tail_start:]
+    return text[:_scan(half, 1)] + marker + text[_scan(half, -1):]
+
+
+def _cut_to_tokens(text: str, budget_tokens: int, count=None) -> str:
+    """把 text 截到不超过 budget_tokens 个 token：开头一半 + 结尾一半，中间留标记。
+
+    结尾保留最终答案所在的段（诊断最需要），开头保留推理的起点。
+    count 是真实 token 计数函数（客户端的 token_count）；没有就用粗估。
+    有真实计数时先按粗估切一刀，再按"实测 / 目标"的比值修正，最多 4 轮。
+    """
+    counter = count or _approx_tokens
+    full = counter(text)
+    if full <= budget_tokens:
+        return text
+    marker = (f"\n…[truncated to fit the context window: ~{full} -> ~{budget_tokens} "
+              f"tokens; middle omitted]…\n")
+    target = max(budget_tokens - counter(marker), 16)
+    est_budget = max(8.0, target * _approx_tokens(text) / full)
+    piece = text
+    for _ in range(4):
+        piece = _cut_by_est(text, est_budget, marker)
+        actual = counter(piece)
+        if actual <= target or est_budget <= 8.0:
+            break
+        est_budget = max(8.0, est_budget * target / actual)
+    return piece
 
 
 # ---------------------------------------------------------------------------
@@ -1431,14 +1475,29 @@ class ReflectionLM:
         return (self.max_context_len or cfg.sro_vllm_max_model_len
                 or _DEFAULT_CONTEXT_TOKENS)
 
-    def _trace_budget(self, n_traces: int, fixed_text: str) -> int:
+    def _token_counter(self):
+        """反思客户端提供的真实 token 计数函数；提供不了时返回 None（退回粗估）。
+
+        真机 2026-12-10/11 两次溢出都出在粗估上：轨迹截到估计 ~1.6 千 token
+        仍然放不下，说明固定部分的 real token 远多于估计。有 tokenizer 就用
+        tokenizer 数，预算才可靠。
+        """
+        try:
+            client = _get_reflection_client()
+        except Exception:
+            return None
+        fn = getattr(client, "token_count", None)
+        return fn if callable(fn) else None
+
+    def _trace_budget(self, n_traces: int, fixed_text: str, count=None) -> int:
         """每条轨迹可用的 token 预算 =（窗口 − 输出上限 − 余量 − 固定文字）/ 轨迹数。
 
         预算小到放不下有意义的一段时抬到 256 并告警——那说明父策略本身
         快占满窗口，应调小 MAX_PROMPT_LENGTH 或 REFLECTION_MAX_TOKENS。
         """
+        counter = count or _approx_tokens
         window = self._reflection_window()
-        fixed = _approx_tokens(fixed_text)
+        fixed = counter(fixed_text)
         per = (window - self.max_tokens - _REFLECTION_OUTPUT_RESERVE - fixed) \
             // max(1, n_traces)
         if per < 256:
@@ -1453,22 +1512,24 @@ class ReflectionLM:
     def _build_diagnostic_feedback(self, traces: list[Trace],
                                    fixed_text: Optional[str] = None,
                                    scale: float = 1.0,
-                                   per_trace: Optional[int] = None) -> str:
+                                   per_trace: Optional[int] = None,
+                                   count=None) -> str:
         """Build diagnostic feedback text from minibatch traces.
 
         Adapts v3's _build_diagnostic_feedback to SRO's Trace objects.
         reflect_wrong_only=True 时只保留错误轨迹（STEVE 式错误驱动，
         已正确样本的反馈是噪声梯度）。
 
-        fixed_text：这条反思 prompt 里不改动的部分（父策略）。给了就按
-        上下文窗口给每条轨迹分预算并截断（真机 2026-12-10：父策略 + 整段
-        轨迹曾撑爆 Qwen3-8B 的 40960 窗口）；None 不截断（旧行为）。
+        fixed_text：这条反思 prompt 里不改动的部分（父策略等）。给了就按
+        上下文窗口给每条轨迹分预算并截断；None 不截断（旧行为）。
+        count：真实 token 计数函数；None 用粗估。
         """
         if self.reflect_wrong_only:
             traces = [t for t in traces if not t.result.correct]
         lines = []
+        counter = count or _approx_tokens
         if per_trace is None and fixed_text is not None:
-            per_trace = self._trace_budget(len(traces), fixed_text)
+            per_trace = self._trace_budget(len(traces), fixed_text, count)
         if per_trace is not None:
             # scale < 1：溢出重试时同比缩小；128 是仍保留头尾两段的下限
             per_trace = max(128, int(per_trace * scale))
@@ -1478,7 +1539,7 @@ class ReflectionLM:
             error_type = "" if t.result.correct else self._classify_error_type(
                 t.result.answer, "", t.trajectory)
             trajectory = t.trajectory
-            raw += _approx_tokens(trajectory)
+            raw += counter(trajectory)
             head = (
                 f"--- Example {i+1} [{status}]"
                 f"{f'  Error type: {error_type}' if error_type else ''}\n"
@@ -1496,15 +1557,17 @@ class ReflectionLM:
                     f"Got '{t.result.answer}'.\n"
                 )
             if per_trace is not None:
-                # 这条记录的预算 = 每条额度 − 除轨迹以外的全部文字（标题行、题面、答案行、诊断）
+                # 这条记录的预算 = 每条额度 − 除轨迹以外的全部文字
                 trajectory = _cut_to_tokens(
-                    trajectory, per_trace - _approx_tokens(head) - _approx_tokens(tail) - 4)
-                kept += _approx_tokens(trajectory)
+                    trajectory,
+                    per_trace - counter(head) - counter(tail) - 4, count)
+                kept += counter(trajectory)
             lines.append(head + trajectory + tail)
         if per_trace is not None and kept < raw:
             print(f"[Reflection] trajectories truncated to fit the context window: "
                   f"~{raw} -> ~{kept} tokens over {len(traces)} traces "
-                  f"(window {self._reflection_window()}, output reserve {self.max_tokens})")
+                  f"(window {self._reflection_window()}, output reserve {self.max_tokens}, "
+                  f"counted {'by the tokenizer' if count is not None else 'by estimate'})")
         return "\n".join(lines)
 
     def _cluster_error_patterns(self, traces: list[Trace]) -> str:
@@ -1852,17 +1915,24 @@ class ReflectionLM:
         error_summary = self._cluster_error_patterns(minibatch_traces)
         sys = ("You are an expert prompt engineer. Return ONLY the new instruction text.")
         return self._call_with_context_retry(
-            sys, lambda scale: self._render_gepa_reflection(
-                parent, minibatch_traces, error_summary, kb_patterns, scale),
+            sys, lambda scale, keep: self._render_gepa_reflection(
+                parent, minibatch_traces, error_summary, kb_patterns, scale, keep),
             label=f"GEPA reflection (iteration {iteration})")
 
     def _render_gepa_reflection(self, parent: Strategy, traces: list[Trace],
                                 error_summary: str,
                                 kb_patterns: Optional[list[str]],
-                                scale: float) -> str:
-        """渲染 GEPA 反思 prompt；scale < 1 时每条轨迹的预算同比缩小（溢出重试用）。"""
+                                scale: float, keep: Optional[int]):
+        """渲染 GEPA 反思 prompt，返回 (prompt, 组成部分)。
+
+        scale < 1 时每条轨迹的预算同比缩小；keep 是保留的轨迹条数。两者都
+        只在溢出重试时使用。
+        """
+        if keep is not None:
+            traces = traces[:keep]
         detailed_traces = self._build_diagnostic_feedback(
-            traces, fixed_text=parent.text + error_summary, scale=scale)
+            traces, fixed_text=parent.text + error_summary, scale=scale,
+            count=self._token_counter())
         reflection_prompt = (
             f"I provided an assistant with the following instruction to solve the task:\n\n"
             f"```\n{parent.text}\n```\n\n"
@@ -1887,31 +1957,67 @@ class ReflectionLM:
             f"Do NOT include explanations — only the new instruction."
             f"{self._strategy_awareness_note(kb_patterns)}"
         )
-        return reflection_prompt
+        return reflection_prompt, {"parent strategy": parent.text,
+                                   "traces": detailed_traces}
 
-    def _call_with_context_retry(self, system: str, render, label: str,
-                                 attempts: int = 4) -> str:
-        """调 render(scale) 渲染 prompt 并调用反思模型；上下文溢出时减半重试。
+    def _log_prompt_breakdown(self, label: str, user: str, parts: dict, counter) -> None:
+        """放不下时打印各部分的真实 token 数和原因，方便在服务器日志里直接定位。"""
+        real = counter is not None
+        counter = counter or _approx_tokens
+        total = counter(user)
+        window = self._reflection_window()
+        detail = ", ".join(f"{name} ~{counter(text)}" for name, text in parts.items())
+        print(f"[Reflection] {label} does not fit the context window: whole prompt "
+              f"~{total} tokens counted {'by the tokenizer' if real else 'by estimate'} "
+              f"(window {window}, output reserve {self.max_tokens}); {detail}")
+        fixed = parts.get("parent strategy", parts.get("prompt versions"))
+        if fixed is not None and counter(fixed) + self.max_tokens > window:
+            print(f"[Reflection] the parent strategy alone (~{counter(fixed)} tokens) plus "
+                  f"the output reserve ({self.max_tokens}) already exceeds the window: "
+                  f"shorten INITIAL_PROMPT / MAX_PROMPT_LENGTH, lower "
+                  f"REFLECTION_MAX_TOKENS, or use a reflection model with a larger window.")
 
-        粗略的 token 估计可能低估真实 token 数（真机 2026-12-10：估计 ~2.9 万、
-        实际 >=40961）。溢出时把每条轨迹的预算减半再渲染，最多重试 attempts-1 次；
-        仍溢出（父策略本身放不下）或别的异常原样上抛——不让引擎因为一次溢出
-        就终止整个进化循环。
+    def _call_with_context_retry(self, system: str, render, label: str) -> str:
+        """渲染反思 prompt 并调用；放不下上下文窗口时逐步缩小再试。
+
+        render(scale, keep) 返回 (prompt, 组成部分)。顺序：轨迹预算减半
+        4 档 → 只保留一半轨迹 → 四分之一。有真实 token 计数时发请求前
+        先量一遍；没有计数就只能靠捕获溢出异常。到头还放不下时打印各部分
+        的 token 数并说明原因（父策略本身放不下时重试是救不了的）。
         """
-        scale = 1.0
-        for attempt in range(attempts):
-            try:
-                return self._call_llm(system=system, user=render(scale))
-            except Exception as e:
-                if attempt == attempts - 1 or not _is_context_overflow(e):
-                    raise
-                print(f"[Reflection] {label}: prompt overflowed the context window "
-                      f"({str(e)[:110]}); retrying with half the trajectory budget")
-                scale *= 0.5
-        raise RuntimeError("unreachable")     # pragma: no cover
+        counter = self._token_counter()
+        window = self._reflection_window()
+        plan = ((1.0, None), (0.5, None), (0.25, None), (0.125, None),
+                (0.125, 2), (0.125, 4))
+        last_error = None
+        for attempt, (scale, keep) in enumerate(plan):
+            user, parts = render(scale, keep)
+            if counter is not None and counter(user) + self.max_tokens > window:
+                fits = False
+            else:
+                try:
+                    return self._call_llm(system=system, user=user)
+                except Exception as e:
+                    if not _is_context_overflow(e):
+                        raise
+                    last_error = e
+                    fits = False
+            if attempt == len(plan) - 1:
+                break
+            how = "fewer traces" if keep else "half the trajectory budget"
+            print(f"[Reflection] {label}: prompt does not fit the context window"
+                  f"{'' if last_error is None else ' (' + str(last_error)[:110] + ')'}; "
+                  f"retrying with {how}")
+        self._log_prompt_breakdown(label, user, parts, counter)
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(
+            f"{label}: the prompt does not fit the reflection model's context "
+            f"window ({window} tokens including a {self.max_tokens}-token output "
+            f"reserve) even with the trajectories cut to the minimum. Shorten the "
+            f"parent strategy (INITIAL_PROMPT / MAX_PROMPT_LENGTH) or use a "
+            f"reflection model with a larger window.")
 
-
-    # ---- NPO：滑动窗口教师反思 ----
     def reflect_npo(self, window: list,
                     kb_patterns: Optional[list[str]] = None) -> str:
         """NPO teacher revision (arXiv:2608.27266 Algorithm 1, step 6).
@@ -1932,28 +2038,33 @@ class ReflectionLM:
         """
         sys = ("You are an expert prompt engineer. Return ONLY the new instruction text.")
         return self._call_with_context_retry(
-            sys, lambda scale: self._render_npo_teacher(window, kb_patterns, scale),
+            sys, lambda scale, keep: self._render_npo_teacher(window, kb_patterns, scale, keep),
             label="NPO teacher revision")
 
-    def _render_npo_teacher(self, window: list,
-                            kb_patterns: Optional[list[str]], scale: float) -> str:
-        """渲染 NPO 教师提示；窗口内所有版本的轨迹共享同一个上下文预算。"""
+    def _render_npo_teacher(self, window: list, kb_patterns: Optional[list[str]],
+                            scale: float, keep: Optional[int]):
+        """渲染 NPO 教师提示，返回 (prompt, 组成部分)；窗口内所有版本的轨迹共享一个预算。"""
         fixed_all = "\n".join(s.text for s, _, _ in window)
-        total_shown = sum(min(len(t), self.pattern_max_traces) for _, t, _ in window)
-        per_trace = (self._trace_budget(total_shown, fixed_all)
+        shown_all = []
+        for _, traces, _ in window:
+            shown = traces[: self.pattern_max_traces]
+            if keep:
+                shown = shown[: max(1, len(shown) // keep)]
+            shown_all.append(shown)
+        total_shown = sum(len(x) for x in shown_all)
+        per_trace = (self._trace_budget(total_shown, fixed_all, self._token_counter())
                      if total_shown else None)
         if per_trace is not None:
             per_trace = max(128, int(per_trace * scale))
         sections = []
-        for v, (strategy, traces, val_score) in enumerate(window, start=1):
+        for v, ((strategy, traces, val_score), shown) in enumerate(zip(window, shown_all), start=1):
             n_ok = sum(1 for t in traces if t.result.correct)
-            shown = traces[: self.pattern_max_traces]
             omitted = len(traces) - len(shown)
             section = (
                 f"=== Prompt version {v} (validation score P({v}) = {val_score:.3f}) ===\n"
                 f"Prompt text:\n```\n{strategy.text}\n```\n\n"
                 f"Rollouts for version {v} ({n_ok}/{len(traces)} correct):\n"
-                f"{self._build_diagnostic_feedback(shown, per_trace=per_trace)}\n"
+                f"{self._build_diagnostic_feedback(shown, per_trace=per_trace, scale=1.0, count=self._token_counter())}\n"
             )
             if omitted > 0:
                 section += f"({omitted} more rollouts omitted for brevity)\n"
@@ -1980,8 +2091,7 @@ class ReflectionLM:
             f"or patch). Do NOT include explanations — only the new instruction."
             f"{self._strategy_awareness_note(kb_patterns)}"
         )
-        return teacher_prompt
-
+        return teacher_prompt, {"prompt versions": fixed_all, "traces": "\n".join(sections)}
 
     # ---- 阶段二：单题动态归纳 ----
     def extract_pattern_from_question(self, question: str) -> Example:
