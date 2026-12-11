@@ -690,6 +690,34 @@ def _is_context_overflow(error: BaseException) -> bool:
         "reduce the length of the input prompt"))
 
 
+_ANSWER_FIELD_CHARS = 200     # 反思 prompt 里"模型答案"字段的上限
+
+
+def _short_answer(answer, limit: int = _ANSWER_FIELD_CHARS) -> str:
+    """反思 prompt 里的"模型答案"字段，超过 limit 字符截断并留标记。
+
+    extract_answer 找不到终答标记时返回整段原文（截断的思考）。直接拼进
+    prompt 等于把轨迹再复制一到两遍，而且不在轨迹预算的截断范围内——真机
+    2026-12-11 的溢出就是它：轨迹预算缩了十倍，答案字段里的全文原封不动。
+    """
+    answer = answer or ""
+    if len(answer) <= limit:
+        return answer
+    return answer[:limit] + f"…[{len(answer) - limit} more chars]"
+
+
+def _answer_field(t: Trace) -> str:
+    """反思 prompt 里的"模型答案"字段。
+
+    verifiable / redaction 类任务的答案就是完整回答（判分对象），原样保留——
+    截掉它，反思模型就看不到模型实际写了什么。其余类型的长答案是
+    extract_answer 找不到终答时返回的整段原文，用 _short_answer 截断。
+    """
+    if t.context.get("answer_type") in ("verifiable", "redaction"):
+        return t.result.answer or ""
+    return _short_answer(t.result.answer)
+
+
 def _cut_by_est(text: str, est_budget: float, marker: str) -> str:
     """按粗估 token 数把 text 截成"开头一半 + 结尾一半"，中间放 marker。"""
     half = max(est_budget - _approx_tokens(marker), 16) / 2
@@ -1547,14 +1575,14 @@ class ReflectionLM:
                 f"Model's full reasoning:\n"
             )
             tail = (
-                f"\nModel's answer: {t.result.answer}\n"
+                f"\nModel's answer: {_answer_field(t)}\n"
                 f"Correct answer: {t.context.get('gold_answer', 'N/A')}\n"
             )
             if not t.result.correct:
                 tail += (
                     f"Diagnosis: The model produced {error_type.replace('_', ' ')}. "
                     f"Reasoning length: {self._count_reasoning_steps(t.trajectory)} estimated steps. "
-                    f"Got '{t.result.answer}'.\n"
+                    f"Got '{_answer_field(t)}'.\n"
                 )
             if per_trace is not None:
                 # 这条记录的预算 = 每条额度 − 除轨迹以外的全部文字
@@ -1664,7 +1692,7 @@ class ReflectionLM:
             # 短期规律：让 LLM 从错题/对题中提炼要点
             for t in wrong[:3]:
                 sys = "You are an experience distillation assistant. Extract one reusable pitfall-avoidance lesson from this failed trajectory (one sentence)."
-                usr = f"Problem:\n{t.query or t.problem}\nWrong answer:\n{t.result.answer}\nTrajectory excerpt:\n{t.trajectory[:200]}{pattern_note}"
+                usr = f"Problem:\n{t.query or t.problem}\nWrong answer:\n{_answer_field(t)}\nTrajectory excerpt:\n{t.trajectory[:200]}{pattern_note}"
                 text = self._call_llm(sys, usr)
                 p = Example(text=text, source_run_id=t.run_id, polarity=-1)
                 p.embedding = self.embedder.embed(text)
@@ -1749,14 +1777,14 @@ class ReflectionLM:
                         "and state a correction rule that prevents this error class "
                         "(one or two sentences).")
                 usr1 = (f"Problem:\n{t.query or t.problem}\n"
-                        f"Model's answer: {t.result.answer}\n"
+                        f"Model's answer: {_answer_field(t)}\n"
                         f"Correct answer: {gold}\n"
                         f"Full reasoning:\n{t.trajectory[:2000]}{pattern_note}")
                 _add(self._call_llm(sys1, usr1), t.run_id, -1)
                 # 角度2：避坑教训（与 basic 同角度，但轨迹更长）
                 sys2 = ("You are an experience distillation assistant. Extract one reusable "
                         "pitfall-avoidance lesson from this failed trajectory (one sentence).")
-                usr2 = (f"Problem:\n{t.query or t.problem}\nWrong answer:\n{t.result.answer}\n"
+                usr2 = (f"Problem:\n{t.query or t.problem}\nWrong answer:\n{_answer_field(t)}\n"
                         f"Trajectory excerpt:\n{t.trajectory[:2000]}{pattern_note}")
                 _add(self._call_llm(sys2, usr2), t.run_id, -1)
 
@@ -1785,7 +1813,7 @@ class ReflectionLM:
                     gold = t.context.get("gold_answer", "N/A")
                     digest_lines.append(
                         f"[{i}] Problem: {(t.query or t.problem)[:150]}\n"
-                        f"    Model answer: {t.result.answer} | Correct: {gold}")
+                        f"    Model answer: {_answer_field(t)} | Correct: {gold}")
                 digest = "\n".join(digest_lines)
                 sys5 = ("You are an error-pattern analyst. Cluster the following failed "
                         "problems by their shared root cause, and for each cluster with "

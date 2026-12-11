@@ -197,6 +197,70 @@ try:
     check("other error propagates", raised, "connection reset")
     check("other error one call", client.calls, 1)
 
+    # ==== 答案字段截断（真机 2026-12-11 的真正根因）====
+    # extract_answer 找不到终答标记时返回整段原文（截断的思考）。反思 prompt 的
+    # 每条记录把"模型答案"写两遍，且不在轨迹预算的截断范围内。
+    client = FlakyClient(0, None)
+    L._get_reflection_client = lambda: client
+
+    def truncated_trace(i):
+        """开思考后被截断的输出：没有 </think>、没有终答标记，答案 = 整段原文。"""
+        raw = f"<think>\nlet me think about problem {i} " + "".join(
+            f"step {j}: consider case {j} and compute {j} * {i + 3}. " for j in range(6000))
+        return Trace(problem=f"q{i}", trajectory=raw, query=f"q{i}",
+                     result=Result(answer=raw, correct=False),
+                     context={"gold_answer": "### 2"})
+
+    raw0 = truncated_trace(0).trajectory
+    check("extraction fallback is the whole output",
+          L.TaskLM.extract_answer(raw0) == raw0.strip(), True)
+    mixed_traces = traces_with(big_traj)[:3] + [truncated_trace(i) for i in (1, 2)]
+    one_copy = _approx_tokens(truncated_trace(1).trajectory)
+    check("two full copies per record would overflow", 2 * 2 * one_copy > 40960, True)
+
+    # GEPA 策略反思
+    client.requests.clear()
+    res, out = quiet(lm.reflect_gepa, parent, mixed_traces, 1)
+    user = client.requests[-1]["user"]
+    check("gepa: long answer gone", "more chars]" in user, True)
+    # 答案字段只剩前 200 字符；全文第 300–500 字符这段只应出现在 reasoning 的开头里
+    span = truncated_trace(1).trajectory[300:500]
+    check("gepa: answer copies are clamped", span in user and user.count(span) == 1, True)
+    check("gepa: fits by estimate", _approx_tokens(user) < window - lm.max_tokens, True)
+
+    # 规律提取：基础模式与丰富模式
+    for mode, span in (("basic", 600), ("rich", 2300)):
+        lm.pattern_gen_mode = mode
+        client.requests.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            lm.reflect(mixed_traces, strategy_text="Be careful.")
+        check(f"{mode} mode made requests", len(client.requests) > 0, True)
+        check(f"{mode}: no unclamped answer",
+              any(truncated_trace(1).trajectory[:span] in r["user"] for r in client.requests), False)
+    lm.pattern_gen_mode = "basic"
+
+    # 可验证 / 脱敏类任务：答案本来就是完整回答（判分对象），不能截
+    response = " ".join(f"paragraph {j} of the full response. " for j in range(300))   # ~2700 字符
+    verifiable = Trace(problem="q9", trajectory=response, query="q9",
+                       result=Result(answer=response, correct=False),
+                       context={"gold_answer": "{}", "answer_type": "verifiable"})
+    check("verifiable answer is the response", L._answer_field(verifiable) == response, True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        feedback = lm._build_diagnostic_feedback([verifiable], fixed_text="Be careful.")
+    check("verifiable kept in feedback", feedback.count(response), 3)       # reasoning + 答案行 + Got '…'
+    client.requests.clear()
+    lm.pattern_gen_mode = "basic"
+    with contextlib.redirect_stdout(io.StringIO()):
+        lm.reflect([verifiable], strategy_text="Be careful.")
+    check("verifiable kept in pattern prompts",
+          all(response in r["user"] for r in client.requests if "Wrong answer:" in r["user"]), True)
+
+    # 抽取型（numeric / freeform）的长答案才截
+    numeric_long = Trace(problem="q8", trajectory=response, query="q8",
+                         result=Result(answer=response, correct=False),
+                         context={"gold_answer": "2", "answer_type": "numeric"})
+    check("numeric long answer clamped", L._answer_field(numeric_long).endswith("more chars]"), True)
+
     # ==== 真实 tokenizer 计数（真机 2026-12-11：估计连错两次后不再猜）====
     import types
     from sro.llm import _CJK_RE
