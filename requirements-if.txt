@@ -4,8 +4,9 @@
 # Only needed when running `--dataset ifbench` or `--dataset livebench`.
 # GSM8K / MATH / AIME / HotpotQA / PUPA do NOT require these.
 #
-# Reading the IFBench / LiveBench parquet files additionally needs a parquet
-# reader — either `datasets` or `pyarrow` (see sro/datasets.py::_read_parquet_rows):
+# IFBench needs nothing else: its split is the fixed file sro/splits/ifbench_gepa.jsonl
+# shipped with the repo. Reading the LiveBench parquet file additionally needs a
+# parquet reader — either `datasets` or `pyarrow` (see sro/datasets.py::_read_parquet_rows):
 #     pip install datasets      # or: pip install pyarrow
 #
 # On first import the vendored instructions_util runs nltk.download() for

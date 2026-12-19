@@ -1,0 +1,36 @@
+{
+ "source_repo": "gepa-ai/gepa-artifact",
+ "source_tree_sha": "cbefbc1aa0f43dd39874ec4bf42211365dbda42e",
+ "train_file": {
+  "path": "gepa_artifact/benchmarks/IFBench/data/IFBench_train.jsonl",
+  "rows_in_source": 14971,
+  "rows_kept": 600,
+  "sha256": "3727cbfa207336b0f26590a7546880d7313c5013f0ecc199cb0bf6bdc8e8d9e7"
+ },
+ "test_file": {
+  "path": "gepa_artifact/benchmarks/IFBench/data/IFBench_test.jsonl",
+  "rows_in_source": 294,
+  "rows_kept": 294,
+  "sha256": "77963c8ca3f889f5eb13622f3cd1eedb1af31c787ff2feed5f331ea1eea978f5"
+ },
+ "layout": {
+  "file": "ifbench_gepa.jsonl",
+  "n_train_file_rows": 600,
+  "n_test_rows": 294,
+  "gepa_split": {
+   "val": [
+    0,
+    300
+   ],
+   "train": [
+    300,
+    600
+   ],
+   "test": [
+    600,
+    894
+   ]
+  }
+ },
+ "sha256": "221c348b0ffe31bac3c72119ef36d6c8ced7c993be7b1cb2219f6de4e6918aa2"
+}

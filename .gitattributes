@@ -1,0 +1,5 @@
+# Fixed data files under version control must keep LF line endings on every platform:
+# sro/splits/ifbench_gepa.meta.json records the sha256 of ifbench_gepa.jsonl as written
+# (LF); a CRLF conversion on Windows checkouts would break that check.
+sro/splits/*.jsonl text eol=lf
+sro/splits/*.json text eol=lf

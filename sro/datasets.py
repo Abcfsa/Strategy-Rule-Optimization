@@ -14,8 +14,10 @@
       gepa_split 与否皆然——2022-24 训练、2025 测试的时间外推划分）
     - gepa_split=True 时对所有数据集生效：忽略 n_train/n_val/n_test/seed，
       改用 GEPA_SPLIT_SIZES 固定规模 + seed=0（详见 load() docstring）
-    - MATH-500 / IFBench / LiveBench 是纯 test 集（无 train 标注），
-      从池中切出 train+val+test 供 SRO 两阶段闭环使用
+    - MATH-500 / LiveBench 是纯 test 集（无 train 标注），从池中切出
+      train+val+test 供 SRO 两阶段闭环使用
+    - IFBench 不走 shuffle：只读仓库内的固定文件 sro/splits/ifbench_gepa.jsonl，
+      按位置切出 val / train / test（GEPA 工件用到的原行），不依赖数据池
 
 判分逻辑在 sro/grading.py 内联实现（从 openai_api_test 移植的纯函数），
 SRO 自包含。答案类型：
@@ -30,8 +32,8 @@ JSON 编码（见 grading.py 各 judger 的 gold 约定）；engine 对这两类
 
 数据集本地路径（相对 SRO 仓库根，可在 config 覆盖）：
     ../gsm8k/main/   ../MATH/   ../MATH-500/   ../HotpotQA/raw/   ../AIME/
-    ../IFBench_modelscope/   ../livebench_instruction_following/
-    ../PAPILLON/pupa/
+    ../livebench_instruction_following/   ../PAPILLON/pupa/
+IFBench 不需要本地数据集：固定文件在仓库内（IFBENCH_PATH 可换成另一份同格式文件）。
 """
 
 from __future__ import annotations
@@ -121,7 +123,6 @@ def _data_dir(name: str) -> Path:
         "math500": repo_root.parent / "MATH-500",
         "hotpotqa": repo_root.parent / "HotpotQA" / "raw",
         "aime": repo_root.parent / "AIME",
-        "ifbench": repo_root.parent / "IFBench_modelscope",
         "livebench": repo_root.parent / "livebench_instruction_following",
         "pupa": repo_root.parent / "PAPILLON" / "pupa",
     }
@@ -409,84 +410,76 @@ def _encode_if_gold(prompt: str, id_list, kwargs_list) -> str:
     }, ensure_ascii=False)
 
 
+# IFBench 固定划分文件：GEPA 工件用到的 600 行训练文件 + 294 行测试集，
+# 由 scripts/build_ifbench_split.py 生成（来源与 sha256 见 ifbench_gepa.meta.json）
+IFBENCH_SPLIT_FILE = Path(__file__).resolve().parent / "splits" / "ifbench_gepa.jsonl"
+IFBENCH_VAL = (0, 300)        # 文件行区间 [起, 止)：验证集
+IFBENCH_TRAIN = (300, 600)    # 文件行区间 [起, 止)：训练集
+IFBENCH_N_TEST_ROWS = 294     # 其后是测试集
+
+
 def _load_ifbench(n_train: int, n_val: int, n_test: int, seed: int):
-    """IFBench：双数据源划分（对齐 GEPA 论文）。
+    """IFBench：固定划分，逐条对齐 GEPA 论文工件。
 
-    train/val 来自 IF_multi_constraints_upto5（IF-RLVR 训练集，95373 条），
-    test 来自 IFBench_test（OOD 约束测试集，300 条）。
+    只读仓库内的固定文件 sro/splits/ifbench_gepa.jsonl（IFBENCH_PATH 可指向另一份
+    同格式文件）。不打乱，不依赖任何 parquet 数据池，换机器或数据副本版本都不变。
+    文件由 scripts/build_ifbench_split.py 从 GEPA 工件生成，来源与校验值见同目录
+    的 ifbench_gepa.meta.json：
+      - 第 0–299 行   = 工件 IFBench_train.jsonl 的前 300 行 → 验证集
+      - 第 300–599 行 = 工件 IFBench_train.jsonl 的第 300–599 行 → 训练集
+      - 第 600–893 行 = 工件 IFBench_test.jsonl 的全部 294 行 → 测试集
 
-    gepa_split=True 时固定 150/300/294（GEPA 论文协议）；
-    gepa_split=False 时按 n_train/n_val/n_test shuffle 切分。
+    每个集合按文件顺序取前 n 条。gepa_split=True 时 n_train/n_val/n_test 为
+    150/300/294，与工件 ifbench_data.py（val_set=[:300]，train_set=[300:600]，
+    test_set=全部）逐条相同；seed 不参与划分。
 
     answer_type=verifiable，answer=约束 gold JSON；problem 用 prompt。
-
-    ifbench_path 应指向数据集根目录（如 ../IFBench_modelscope），
-    根目录下需包含：
-    - IF_multi_constraints_upto5/data/train-*.parquet
-    - IFBench_test/data/train-*.parquet
     """
-    d = _data_dir("ifbench")
+    cfg = get_config()
+    path = Path(cfg.ifbench_path) if cfg.ifbench_path else IFBENCH_SPLIT_FILE
+    if not path.exists():
+        raise FileNotFoundError(f"IFBench split file not found: {path}")
 
-    # ifbench_path 可能指向根目录或 IFBench_test 子目录
-    # 统一推断根目录
-    if d.name == "IFBench_test":
-        root = d.parent
-    else:
-        root = d
-
-    # 1. 加载训练集（IF_multi_constraints_upto5）
-    train_pq = root / "IF_multi_constraints_upto5" / "data" / "train-00000-of-00001.parquet"
-    if not train_pq.exists():
-        raise FileNotFoundError(
-            f"IF-RLVR training parquet not found: {train_pq}\n"
-            f"IFBench requires both IFBench_test (test) and "
-            f"IF_multi_constraints_upto5 (train/val) datasets in {root}"
+    with open(path, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    if len(rows) != IFBENCH_TRAIN[1] + IFBENCH_N_TEST_ROWS:
+        raise ValueError(
+            f"{path}: expected {IFBENCH_TRAIN[1] + IFBENCH_N_TEST_ROWS} rows "
+            f"(600 train-file rows + {IFBENCH_N_TEST_ROWS} test rows), got {len(rows)}"
         )
-    train_rows = _read_parquet_rows(train_pq)
-    train_items: list[TrainSample] = []
-    for it in train_rows:
-        prompt = it.get("prompt", "")
-        ids = it.get("instruction_id_list", [])
-        kwargs = it.get("kwargs", [])
-        if not prompt or not ids:
-            continue
-        if len(ids) != len(kwargs):
-            raise ValueError(
-                f"IF-RLVR row key={it.get('key')!r}: {len(ids)} instruction ids "
-                f"vs {len(kwargs)} kwargs — data is malformed"
-            )
-        train_items.append(TrainSample(
-            problem=prompt,
-            answer=_encode_if_gold(prompt, ids, kwargs),
-            answer_type="verifiable",
-        ))
 
-    # 2. 加载测试集（IFBench_test）
-    test_pq = root / "IFBench_test" / "data" / "train-00000-of-00001.parquet"
-    if not test_pq.exists():
-        raise FileNotFoundError(f"IFBench test parquet not found: {test_pq}")
-    test_rows = _read_parquet_rows(test_pq)
-    test_items: list[TrainSample] = []
-    for it in test_rows:
-        prompt = it.get("prompt", "")
-        ids = it.get("instruction_id_list", [])
-        kwargs = it.get("kwargs", [])
-        if not prompt or not ids:
-            continue
-        if len(ids) != len(kwargs):
-            raise ValueError(
-                f"IFBench row key={it.get('key')!r}: {len(ids)} instruction ids "
-                f"vs {len(kwargs)} kwargs — data is malformed"
+    def build(part: list, offset: int) -> list[TrainSample]:
+        items: list[TrainSample] = []
+        for i, it in enumerate(part):
+            prompt = it.get("prompt") or ""
+            ids = it.get("instruction_id_list") or []
+            kwargs = it.get("kwargs") or []
+            if not prompt or not ids:
+                raise ValueError(
+                    f"{path} row {offset + i} (key={it.get('key')!r}): "
+                    f"empty prompt or instruction_id_list"
             )
-        test_items.append(TrainSample(
-            problem=prompt,
-            answer=_encode_if_gold(prompt, ids, kwargs),
-            answer_type="verifiable",
-        ))
+            if len(ids) != len(kwargs):
+                raise ValueError(
+                    f"{path} row {offset + i} (key={it.get('key')!r}): {len(ids)} "
+                    f"instruction ids vs {len(kwargs)} kwargs — data is malformed"
+                )
+            items.append(TrainSample(
+                problem=prompt,
+                answer=_encode_if_gold(prompt, ids, kwargs),
+                answer_type="verifiable",
+            ))
+        return items
 
-    # 3. 划分：train/val 来自 train_items，test 来自 test_items
-    train, val, _ = _shuffle_split3(train_items, n_train, n_val, 0, seed)
-    test = _take_first(test_items, n_test, seed)
+    v0, v1 = IFBENCH_VAL
+    t0, t1 = IFBENCH_TRAIN
+    val = build(rows[v0:v1][:n_val], v0) if n_val > 0 else []
+    train = build(rows[t0:t1][:n_train], t0) if n_train > 0 else []
+    test = build(rows[t1:], t1)[:max(n_test, 0)] if n_test > 0 else []
+    if n_val <= 0 or n_train <= 0:
+        raise ValueError(
+            f"Not enough data: n_train={n_train}, n_val={n_val} must both be > 0"
+        )
     return train, val, test
 
 
@@ -603,8 +596,8 @@ _LOADERS = {
 # GSM8K / MATH / MATH-500 为 GEPA 未使用的数据集，无论文规格，
 # 对齐 GEPA 量级取 150/300/300（math500 池仅 500，test 取剩余 50；
 # livebench 按本地 400 条三等分 133/133/134）。
-# 本地池不足时按 _shuffle_split3 的 clamp 自动收缩（ifbench 发布集仅 ~294 条，
-# GEPA 的 train/val 源 IF-RLVR Train 不在本地，val/test 平分剩余池）。
+# 本地池不足时按 _shuffle_split3 的 clamp 自动收缩。ifbench 例外：不 shuffle，
+# 直接读仓库内固定文件的原行（val 300 / train 150 / test 294），逐条同 GEPA 工件。
 GEPA_SPLIT_SIZES = {
     "gsm8k":     (150, 300, 300),
     "math":      (150, 300, 300),
@@ -752,7 +745,8 @@ def load(dataset: str, n_train=50, n_val=30, n_test=150,
       - livebench: Random(0) 打乱后三等分 ~133/133/134（GEPA LiveBench 协议）
       - hotpotqa:  train 文件取 150；dev 文件 shuffle(0) 后 300 val + 300 test
       - gsm8k / math: train 池 shuffle(0) 切 150/300；官方 test 文件取 300
-      - ifbench / math500: 纯 test 池 shuffle(0) 切三段（池不足自动 clamp）
+      - math500:  纯 test 池 shuffle(0) 切三段（池不足自动 clamp）
+      - ifbench:  不 shuffle；固定文件按位置切 val 300 / train 150 / test 294
     混合 + gepa_split：两集各按上述协议取数后 train/val/test 分别拼接。
     """
     if "+" in dataset:
